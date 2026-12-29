@@ -1,0 +1,11 @@
+{
+  "name": "adb-device-manager",
+  "private": true,
+  "scripts": {
+    "start": "cargo run",
+    "dev": "cargo run",
+    "build": "cargo build",
+    "test": "cargo test",
+    "check": "cargo fmt --check && cargo clippy --all-targets -- -D warnings"
+  }
+}
