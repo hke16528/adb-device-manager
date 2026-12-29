@@ -137,6 +137,7 @@ impl DeviceManager {
 		cx: &mut Context<Self>,
 	) -> Div {
 		let forget_key = key.clone();
+		let has_reverse = !self.snapshot.settings.reverse.rules(&key).is_empty();
 
 		div()
 			.flex()
@@ -180,6 +181,14 @@ impl DeviceManager {
 						)
 					}),
 			)
+			.when(registered && has_reverse, |view| {
+				view.child(
+					div()
+						.text_xs()
+						.text_color(cx.theme().muted_foreground)
+						.child("등록 삭제 후에도 저장된 리버스는 유지됩니다."),
+				)
+			})
 	}
 
 	fn submit_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {

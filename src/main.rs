@@ -5,6 +5,7 @@ mod device_model;
 mod inventory;
 mod mirror;
 mod reconnect;
+mod reverse;
 mod settings;
 mod view;
 mod worker;

@@ -1,3 +1,5 @@
+mod reverse;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -13,7 +15,10 @@ use crate::mirror::{
 	self, Controller as MirrorController, Launch as MirrorLaunch, Update as MirrorUpdate,
 };
 use crate::reconnect::Reconnect;
+use crate::reverse::{ReversePanel, Rule};
 use crate::settings::{Settings, SettingsStore};
+
+use self::reverse::ReverseState;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MIRROR_POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -34,6 +39,18 @@ pub(crate) enum Request {
 	Forget(DeviceKey),
 	StartMirror(DeviceKey),
 	StopMirror(DeviceKey),
+	ObserveReverse(Option<DeviceKey>),
+	RefreshReverse,
+	RestoreReverse(DeviceKey),
+	SaveReverse {
+		device: DeviceKey,
+		original: Option<Rule>,
+		rule: Rule,
+	},
+	DeleteReverse {
+		device: DeviceKey,
+		rule: Rule,
+	},
 	SaveSettings {
 		adb_path: String,
 		auto_reconnect: bool,
@@ -57,6 +74,7 @@ pub(crate) struct Snapshot {
 	pub(crate) storage_issue: Option<String>,
 	pub(crate) mirrors: Vec<MirrorSession>,
 	pub(crate) mirror_issue: Option<String>,
+	pub(crate) reverse: ReversePanel,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,6 +109,7 @@ struct Worker {
 	mirrors: Vec<MirrorSession>,
 	mirror_issue: Option<String>,
 	product_names: HashMap<String, ProductName>,
+	reverse: ReverseState,
 }
 
 struct ProductName {
@@ -118,6 +137,7 @@ impl Worker {
 			mirrors: Vec::new(),
 			mirror_issue: None,
 			product_names: HashMap::new(),
+			reverse: ReverseState::default(),
 		}
 	}
 
@@ -137,12 +157,14 @@ impl Worker {
 					let result = self.handle(request);
 					next_poll = Instant::now() + POLL_INTERVAL;
 
-					Some(result)
+					result
 				}
 				Err(RecvTimeoutError::Timeout) => {
 					if Instant::now() >= next_poll {
 						self.refresh();
 						self.retry_connection();
+						self.restore_reverse_on_connection();
+						self.refresh_reverse_panel();
 						next_poll = Instant::now() + POLL_INTERVAL;
 					}
 
@@ -173,8 +195,8 @@ impl Worker {
 		}
 	}
 
-	fn handle(&mut self, request: Request) -> Result<String, String> {
-		match request {
+	fn handle(&mut self, request: Request) -> Option<Result<String, String>> {
+		Some(match request {
 			Request::Refresh => {
 				self.refresh();
 
@@ -190,13 +212,26 @@ impl Worker {
 			Request::Forget(key) => self.forget(&key),
 			Request::StartMirror(key) => self.start_mirror(&key),
 			Request::StopMirror(key) => self.stop_mirror(&key),
+			Request::ObserveReverse(device) => {
+				self.observe_reverse(device);
+
+				return None;
+			}
+			Request::RefreshReverse => self.refresh_reverse(),
+			Request::RestoreReverse(device) => self.restore_reverse(&device),
+			Request::SaveReverse {
+				device,
+				original,
+				rule,
+			} => self.save_reverse(&device, original, rule),
+			Request::DeleteReverse { device, rule } => self.delete_reverse(&device, rule),
 			Request::SaveSettings {
 				adb_path,
 				auto_reconnect,
 				scrcpy_path,
 				always_on_top,
 			} => self.save_settings(adb_path, auto_reconnect, scrcpy_path, always_on_top),
-		}
+		})
 	}
 
 	fn refresh(&mut self) {
@@ -743,6 +778,7 @@ impl Worker {
 			storage_issue: self.storage_issue.clone(),
 			mirrors: self.mirrors.clone(),
 			mirror_issue: self.mirror_issue.clone(),
+			reverse: self.reverse.panel.clone(),
 		}
 	}
 }

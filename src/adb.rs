@@ -140,16 +140,24 @@ impl<'a> Adb<'a> {
 	}
 
 	pub(crate) fn reconnect_usb(&self, serial: &str) -> Result<(), String> {
-		self.run(&["-s", serial, "reconnect"], None, COMMAND_TIMEOUT)?;
+		self.device_command(serial, &["reconnect"])?;
 
 		Ok(())
 	}
 
 	pub(crate) fn product_name(&self, serial: &str) -> Result<Option<String>, String> {
-		let output = self.run(&["-s", serial, "shell",
-			"getprop ro.product.marketname; getprop ro.product.vendor.marketname; getprop ro.vendor.product.marketname"], None, COMMAND_TIMEOUT)?;
+		let output = self.device_command(serial, &["shell",
+			"getprop ro.product.marketname; getprop ro.product.vendor.marketname; getprop ro.vendor.product.marketname"])?;
 
 		Ok(parse_product_name(&output))
+	}
+
+	pub(crate) fn device_command(&self, serial: &str, args: &[&str]) -> Result<String, String> {
+		let mut command = Vec::with_capacity(args.len() + 2);
+		command.extend_from_slice(&["-s", serial]);
+		command.extend_from_slice(args);
+
+		self.run(&command, None, COMMAND_TIMEOUT)
 	}
 
 	fn run(&self, args: &[&str], input: Option<&str>, timeout: Duration) -> Result<String, String> {

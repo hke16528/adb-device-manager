@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::inventory::Registration;
 use crate::mirror::MirrorSettings;
+use crate::reverse::ReverseSettings;
 
 const SETTINGS_VERSION: u32 = 1;
 
@@ -18,6 +19,7 @@ pub(crate) struct Settings {
 	pub(crate) auto_reconnect: bool,
 	pub(crate) devices: Vec<Registration>,
 	pub(crate) mirror: MirrorSettings,
+	pub(crate) reverse: ReverseSettings,
 }
 
 pub(crate) struct SettingsStore {
@@ -33,6 +35,7 @@ impl Default for Settings {
 			auto_reconnect: true,
 			devices: Vec::new(),
 			mirror: MirrorSettings::default(),
+			reverse: ReverseSettings::default(),
 		}
 	}
 }
@@ -118,4 +121,47 @@ fn settings_directory() -> Option<PathBuf> {
 		.or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
 
 	directory.map(|path| path.join("ADB Device Manager"))
+}
+
+#[cfg(test)]
+mod tests {
+	use crate::inventory::{DeviceKey, Registration};
+	use crate::mirror::Placement;
+	use crate::reverse::Rule;
+
+	use super::Settings;
+
+	#[test]
+	fn preserves_korean_alias_connection_intent_window_and_reverse_rules_in_json() {
+		let key = DeviceKey::Wifi("adb-example".into());
+		let mut expected = Settings::default();
+		expected.devices.push(Registration {
+			key: key.clone(),
+			alias: "테스트 태블릿".into(),
+			model: Some("SM-T510".into()),
+			product_name: Some("갤럭시 탭 A 10.1 (2019)".into()),
+			endpoint: Some("192.0.2.1:33333".parse().unwrap()),
+			manually_disconnected: true,
+			reconnect_authorized: true,
+		});
+		expected.mirror.always_on_top = true;
+		expected.mirror.remember(
+			key.clone(),
+			Placement {
+				x: -460,
+				y: 120,
+				width: 400,
+				height: 600,
+			},
+		);
+		expected
+			.reverse
+			.replace(&key, None, Rule::parse("8080", "8081").unwrap());
+
+		let json = serde_json::to_string_pretty(&expected).unwrap();
+		let loaded: Settings = serde_json::from_str(&json).unwrap();
+
+		assert!(json.contains("테스트 태블릿"));
+		assert_eq!(loaded, expected);
+	}
 }

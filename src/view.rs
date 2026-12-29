@@ -1,4 +1,5 @@
 mod forms;
+mod reverse;
 
 use std::sync::mpsc::Sender;
 
@@ -14,6 +15,7 @@ use gpui_component::{ActiveTheme, Disableable, Sizable};
 use crate::adb::Transport;
 use crate::inventory::{DeviceKey, DeviceRow, RowStatus};
 use crate::mirror;
+use crate::reverse::Rule;
 use crate::worker::{self, Event, MirrorPhase, Request, Snapshot, WorkerChannels};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -29,6 +31,7 @@ enum Panel {
 	Connect,
 	Pair,
 	Settings,
+	Reverse,
 }
 
 struct Notice {
@@ -53,6 +56,10 @@ pub(crate) struct DeviceManager {
 	auto_reconnect: bool,
 	scrcpy_path: Entity<InputState>,
 	always_on_top: bool,
+	reverse_device_port: Entity<InputState>,
+	reverse_pc_port: Entity<InputState>,
+	reverse_editing: Option<Rule>,
+	reverse_pending: Option<Rule>,
 }
 
 impl DeviceManager {
@@ -70,6 +77,8 @@ impl DeviceManager {
 		let adb_path = cx.new(|cx| InputState::new(window, cx).placeholder("PATH에서 자동 검색"));
 		let scrcpy_path =
 			cx.new(|cx| InputState::new(window, cx).placeholder("PATH에서 자동 검색"));
+		let reverse_device_port = cx.new(|cx| InputState::new(window, cx).placeholder("8080"));
+		let reverse_pc_port = cx.new(|cx| InputState::new(window, cx).placeholder("8080"));
 
 		let (worker, notice) = match worker::start() {
 			Ok(WorkerChannels {
@@ -127,6 +136,10 @@ impl DeviceManager {
 			auto_reconnect: true,
 			scrcpy_path,
 			always_on_top: false,
+			reverse_device_port,
+			reverse_pc_port,
+			reverse_editing: None,
+			reverse_pending: None,
 		}
 	}
 
@@ -138,6 +151,13 @@ impl DeviceManager {
 			}
 			Event::Operation(result) => {
 				self.busy = false;
+
+				if let Some(rule) = self.reverse_pending.take()
+					&& result.is_ok()
+				{
+					self.reverse_editing = Some(rule);
+				}
+
 				self.notice = Some(match result {
 					Ok(text) => Notice { text, error: false },
 					Err(text) => Notice { text, error: true },
@@ -193,6 +213,10 @@ impl DeviceManager {
 		if self.panel == Panel::Pair && panel != Panel::Pair {
 			self.pair_code
 				.update(cx, |state, cx| state.set_value("", window, cx));
+		}
+
+		if self.panel == Panel::Reverse && panel != Panel::Reverse {
+			self.observe_reverse(None, cx);
 		}
 
 		self.panel = panel;
@@ -571,6 +595,18 @@ impl DeviceManager {
 			})
 			.child(self.render_device_actions(row, serial, cx))
 			.child(self.render_mirror(row, cx))
+			.when(
+				row.registered
+					|| row.status == RowStatus::Online
+					|| !self.snapshot.settings.reverse.rules(&row.key).is_empty(),
+				|view| {
+					view.child(
+						Button::new("open-reverse").label("포트 매핑").on_click(
+							cx.listener(|view, _, window, cx| view.open_reverse(window, cx)),
+						),
+					)
+				},
+			)
 			.child(div().h_px().bg(cx.theme().border))
 			.child(self.render_registration(row.registered, row.key.clone(), cx))
 	}
@@ -724,6 +760,7 @@ impl Render for DeviceManager {
 			Panel::Pair => self.render_pair(cx),
 			Panel::Connect => self.render_connect(cx),
 			Panel::Settings => self.render_settings(cx),
+			Panel::Reverse => self.render_reverse(cx),
 		};
 
 		div()
@@ -745,7 +782,11 @@ impl Render for DeviceManager {
 					.child(
 						div()
 							.id("details-panel")
-							.w(px(328.))
+							.w(px(if self.panel == Panel::Reverse {
+								415.
+							} else {
+								328.
+							}))
 							.flex_shrink_0()
 							.min_h_0()
 							.overflow_y_scroll()
