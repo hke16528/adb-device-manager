@@ -14,7 +14,7 @@ use crate::inventory::{DeviceKey, DeviceRow, Registration, RowStatus, device_row
 use crate::mirror::{
 	self, Controller as MirrorController, Launch as MirrorLaunch, Update as MirrorUpdate,
 };
-use crate::reconnect::Reconnect;
+use crate::reconnect::{Progress as ReconnectProgress, Reconnect};
 use crate::reverse::{ReversePanel, Rule};
 use crate::settings::{Settings, SettingsStore};
 
@@ -75,6 +75,7 @@ pub(crate) struct Snapshot {
 	pub(crate) mirrors: Vec<MirrorSession>,
 	pub(crate) mirror_issue: Option<String>,
 	pub(crate) reverse: ReversePanel,
+	pub(crate) reconnect: Vec<ReconnectProgress>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -155,6 +156,7 @@ impl Worker {
 			let operation = match requests.recv_timeout(delay) {
 				Ok(request) => {
 					let result = self.handle(request);
+					self.observe_reconnect();
 					next_poll = Instant::now() + POLL_INTERVAL;
 
 					result
@@ -162,6 +164,7 @@ impl Worker {
 				Err(RecvTimeoutError::Timeout) => {
 					if Instant::now() >= next_poll {
 						self.refresh();
+						self.observe_reconnect();
 						self.retry_connection();
 						self.restore_reverse_on_connection();
 						self.refresh_reverse_panel();
@@ -675,6 +678,17 @@ impl Worker {
 		}
 	}
 
+	fn observe_reconnect(&mut self) {
+		if !self.settings.auto_reconnect {
+			return;
+		}
+
+		let rows = self.rows();
+		let services = (self.adb_issue.is_none() && self.discovery_issue.is_none())
+			.then_some(self.services.as_slice());
+		self.reconnect.observe(&rows, services, Instant::now());
+	}
+
 	fn retry_connection(&mut self) {
 		if !self.settings.auto_reconnect || self.adb_issue.is_some() {
 			return;
@@ -685,9 +699,22 @@ impl Worker {
 			return;
 		};
 
-		if self.connect_transport(&key, address).is_ok() {
+		let result = self.connect_transport(&key, address).and_then(|()| {
 			self.refresh_devices();
-		}
+			let connected = self
+				.find_row(&key)
+				.is_some_and(|row| row.status == RowStatus::Online);
+
+			if connected {
+				return Ok(());
+			}
+
+			Err(self.adb_issue.clone().unwrap_or_else(|| {
+				"ADB가 연결 요청을 수락했습니다. 기기의 연결 상태를 확인하지 못했습니다.".into()
+			}))
+		});
+		self.reconnect.finish(&key, result, Instant::now());
+		self.observe_reconnect();
 	}
 
 	fn registration(&self, key: &DeviceKey, endpoint: Option<SocketAddr>) -> Registration {
@@ -764,8 +791,11 @@ impl Worker {
 	}
 
 	fn snapshot(&self) -> Snapshot {
+		let rows = self.rows();
+		let reconnect = self.reconnect.progress(&rows, Instant::now());
+
 		Snapshot {
-			rows: self.rows(),
+			rows,
 			pairing_services: self
 				.services
 				.iter()
@@ -779,6 +809,7 @@ impl Worker {
 			mirrors: self.mirrors.clone(),
 			mirror_issue: self.mirror_issue.clone(),
 			reverse: self.reverse.panel.clone(),
+			reconnect,
 		}
 	}
 }

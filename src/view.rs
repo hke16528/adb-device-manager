@@ -15,6 +15,9 @@ use gpui_component::{ActiveTheme, Disableable, Sizable};
 use crate::adb::Transport;
 use crate::inventory::{DeviceKey, DeviceRow, RowStatus};
 use crate::mirror;
+use crate::reconnect::{
+	Phase as ReconnectPhase, Progress as ReconnectProgress, Trigger as ReconnectTrigger,
+};
 use crate::reverse::Rule;
 use crate::worker::{self, Event, MirrorPhase, Request, Snapshot, WorkerChannels};
 
@@ -593,6 +596,13 @@ impl DeviceManager {
 						.child("이 기기에 대한 앱의 자동 재연결이 중지되었습니다."),
 				)
 			})
+			.when_some(
+				self.snapshot
+					.reconnect
+					.iter()
+					.find(|progress| progress.key == row.key),
+				|view, progress| view.child(render_reconnect_progress(progress, cx)),
+			)
 			.child(self.render_device_actions(row, serial, cx))
 			.child(self.render_mirror(row, cx))
 			.when(
@@ -846,6 +856,40 @@ fn transport_label(transport: Transport) -> &'static str {
 		Transport::Wifi => "Wi-Fi",
 		Transport::Emulator => "에뮬레이터",
 	}
+}
+
+fn render_reconnect_progress(progress: &ReconnectProgress, cx: &Context<DeviceManager>) -> Div {
+	let count = format!("자동 재연결 {} / {}회", progress.used, progress.limit);
+	let status = match progress.phase {
+		ReconnectPhase::Ready => "다음 재연결을 준비 중입니다.",
+		ReconnectPhase::WaitingToRetry => "다음 시도까지 대기 중입니다.",
+		ReconnectPhase::WaitingForAddress => "기기의 무선 연결 주소를 찾는 중입니다.",
+		ReconnectPhase::WaitingForAdb => "ADB가 응답할 때까지 대기 중입니다.",
+		ReconnectPhase::WaitingForAuthorization => "기기에서 디버깅 연결을 승인해 주세요.",
+		ReconnectPhase::Restricted => "기기가 제한된 상태여서 자동 재연결을 대기 중입니다.",
+		ReconnectPhase::Exhausted => "이번 자동 재연결 시도 횟수를 모두 사용했습니다.",
+	};
+	let trigger = match progress.trigger {
+		Some(ReconnectTrigger::AddressChanged) => {
+			Some("연결 주소 변경을 감지해 재시도를 시작했습니다.")
+		}
+		Some(ReconnectTrigger::Rediscovered) => {
+			Some("mDNS에서 기기를 다시 발견해 재시도를 시작했습니다.")
+		}
+		None => None,
+	};
+
+	div().flex().flex_col().gap_1().p_2().rounded_md().bg(cx.theme().muted).text_sm()
+		.child(div().font_weight(FontWeight::SEMIBOLD).child(count))
+		.child(status)
+		.when_some(trigger, |view, trigger| view.child(div().text_xs().text_color(cx.theme().muted_foreground).child(trigger)))
+		.when_some(progress.error.as_ref(), |view, error| {
+			view.child(div().text_xs().text_color(cx.theme().warning).child(format!("최근 실패  {error}")))
+		})
+		.when(progress.phase == ReconnectPhase::Exhausted, |view| {
+			view.child(div().text_xs().text_color(cx.theme().muted_foreground)
+				.child("기기의 무선 디버깅과 연결 주소를 확인한 뒤 아래의 ‘연결’ 또는 상단의 ‘주소로 연결’을 사용하세요."))
+		})
 }
 
 fn transport_icon(transport: Transport) -> &'static str {
