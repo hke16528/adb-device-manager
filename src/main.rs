@@ -22,6 +22,7 @@ use crate::view::DeviceManager;
 fn main() {
 	application().with_assets(AllAssets).run(|cx: &mut App| {
 		gpui_component::init(cx);
+		view::bind_keys(cx);
 
 		let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
 		let options = WindowOptions {

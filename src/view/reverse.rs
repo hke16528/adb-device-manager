@@ -1,22 +1,27 @@
 use gpui::prelude::FluentBuilder;
-use gpui::{Context, Div, FontWeight, ParentElement, Styled, Window, div};
-use gpui_component::button::{Button, ButtonVariants};
+use gpui::{Context, Div, FontWeight, ParentElement, Styled, Window, div, px, svg};
 use gpui_component::input::Input;
-use gpui_component::{ActiveTheme, Disableable, Sizable};
+use gpui_component::{ActiveTheme, Disableable};
 
 use crate::inventory::{DeviceKey, RowStatus};
 use crate::reverse::Rule;
 use crate::worker::Request;
 
+use super::details::{panel_title, surface};
+use super::theme::{ButtonTone, Palette, button, icon};
 use super::{DeviceManager, Panel};
 
 impl DeviceManager {
 	pub(super) fn open_reverse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-		let Some(key) = self.selected.clone() else {
+		let Some(key) = self.selection.current.clone() else {
 			return;
 		};
 
-		self.edit_reverse(None, window, cx);
+		if self.reverse_target.as_ref() != Some(&key) {
+			self.edit_reverse(None, window, cx);
+		}
+
+		self.reverse_target = Some(key.clone());
 		self.observe_reverse(Some(key), cx);
 		self.open_panel(Panel::Reverse, window, cx);
 	}
@@ -32,20 +37,18 @@ impl DeviceManager {
 	}
 
 	pub(super) fn render_reverse(&self, cx: &Context<Self>) -> Div {
-		let Some(key) = self.selected.as_ref() else {
+		let Some(key) = self.reverse_target.as_ref() else {
 			return div().child("기기를 선택하세요.");
 		};
-		let online = self
-			.selected_row()
-			.is_some_and(|row| row.status == RowStatus::Online);
+		let row = self.snapshot.rows.iter().find(|row| row.key == *key);
+		let online = row.is_some_and(|row| row.status == RowStatus::Online);
+		let colors = Palette::new(cx);
 		let panel =
 			(self.snapshot.reverse.device.as_ref() == Some(key)).then_some(&self.snapshot.reverse);
 		let active = panel.map_or(&[][..], |panel| panel.active.as_slice());
 		let saved = self.snapshot.settings.reverse.rules(key);
 		let restore_key = key.clone();
-		let title = self
-			.selected_row()
-			.map_or_else(|| key.identifier(), |row| row.title());
+		let title = row.map_or_else(|| key.identifier(), |row| row.title());
 
 		let saved_rows = saved.iter().map(|rule| {
 			let mapping = active
@@ -71,35 +74,91 @@ impl DeviceManager {
 			.collect();
 		let empty = saved.is_empty() && live_rows.is_empty();
 
-		div().flex().flex_col().gap_4()
-			.child(div().flex().justify_between().items_center().gap_2()
-				.child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("포트 매핑"))
-				.child(Button::new("close-reverse").ghost().small().label("닫기")
-					.on_click(cx.listener(|view, _, window, cx| view.open_panel(Panel::Details, window, cx)))))
-			.child(div().text_sm().text_color(cx.theme().muted_foreground).child(title))
-			.child(div().text_sm().child("기기의 로컬 TCP 포트를 PC의 TCP 포트에 연결합니다. 저장한 매핑은 기기가 다시 연결될 때 복원됩니다."))
+		surface(colors)
+			.flex()
+			.flex_col()
+			.gap_4()
+			.child(panel_title("포트 매핑", self.selected_row().is_some(), cx))
+			.child(div().text_color(colors.muted).child(title))
+			.child(div().child(
+				"기기 TCP 포트를 PC에 연결합니다. 저장한 매핑은 기기가 다시 연결될 때 복원됩니다.",
+			))
 			.child(self.render_reverse_form(cx))
 			.child(div().h_px().bg(cx.theme().border))
-			.child(div().flex().justify_between().items_center()
-				.child(div().font_weight(FontWeight::SEMIBOLD).child("매핑 목록"))
-				.child(div().flex().gap_2()
-					.child(Button::new("restore-reverse").small().label("저장한 매핑 복원").disabled(self.busy || !online || saved.is_empty())
-						.on_click(cx.listener(move |view, _, _, cx| view.request(Request::RestoreReverse(restore_key.clone()), cx))))
-					.child(Button::new("refresh-reverse").small().label("새로 고침").disabled(self.busy || !online)
-						.on_click(cx.listener(|view, _, _, cx| view.request(Request::RefreshReverse, cx))))))
-			.when_some(panel.and_then(|panel| panel.error.as_ref()), |view, error| {
-				view.child(div().text_color(cx.theme().danger).text_sm().child(error.clone()))
-			})
-			.when_some(panel.and_then(|panel| panel.restore_issue.as_ref()), |view, error| {
-				view.child(div().text_color(cx.theme().warning).text_sm().child(error.clone()))
-			})
+			.child(
+				div()
+					.flex()
+					.justify_between()
+					.items_center()
+					.child(div().font_weight(FontWeight::SEMIBOLD).child("매핑 목록"))
+					.child(
+						div()
+							.flex()
+							.gap_2()
+							.child(
+								button("restore-reverse", ButtonTone::Secondary, colors, cx)
+									.label("저장한 매핑 복원")
+									.disabled(self.busy || !online || saved.is_empty())
+									.on_click(cx.listener(move |view, _, _, cx| {
+										view.request(
+											Request::RestoreReverse(restore_key.clone()),
+											cx,
+										)
+									})),
+							)
+							.child(
+								button("refresh-reverse", ButtonTone::Plain, colors, cx)
+									.icon(icon("icons/refresh-cw.svg"))
+									.label("새로 고침")
+									.disabled(self.busy || !online)
+									.on_click(cx.listener(|view, _, _, cx| {
+										view.request(Request::RefreshReverse, cx)
+									})),
+							),
+					),
+			)
+			.when_some(
+				panel.and_then(|panel| panel.error.as_ref()),
+				|view, error| {
+					view.child(
+						div()
+							.text_color(cx.theme().danger)
+							.text_sm()
+							.child(error.clone()),
+					)
+				},
+			)
+			.when_some(
+				panel.and_then(|panel| panel.restore_issue.as_ref()),
+				|view, error| {
+					view.child(
+						div()
+							.text_color(cx.theme().warning)
+							.text_sm()
+							.child(error.clone()),
+					)
+				},
+			)
 			.when(empty, |view| {
-				view.child(div().text_color(cx.theme().muted_foreground).text_sm().child("표시할 TCP 매핑이 없습니다."))
+				view.child(
+					div()
+						.text_color(cx.theme().muted_foreground)
+						.text_sm()
+						.child("표시할 TCP 매핑이 없습니다."),
+				)
 			})
-			.child(div().flex().flex_col().gap_2().children(saved_rows).children(live_rows))
+			.child(
+				div()
+					.flex()
+					.flex_col()
+					.gap_2()
+					.children(saved_rows)
+					.children(live_rows),
+			)
 	}
 
 	fn render_reverse_form(&self, cx: &Context<Self>) -> Div {
+		let colors = Palette::new(cx);
 		let submit_label = if self.reverse_editing.is_some() {
 			"수정 저장"
 		} else {
@@ -108,64 +167,71 @@ impl DeviceManager {
 
 		div()
 			.flex()
-			.flex_col()
+			.items_end()
 			.gap_2()
+			.p_3()
+			.rounded(px(10.))
+			.bg(colors.canvas)
 			.child(
 				div()
+					.flex_1()
+					.min_w_0()
 					.flex()
-					.gap_2()
+					.flex_col()
+					.gap_1()
+					.child(div().text_color(colors.muted).child("기기 포트"))
 					.child(
-						div()
-							.flex_1()
-							.flex()
-							.flex_col()
-							.gap_1()
-							.child("기기 포트")
-							.child(
-								Input::new(&self.reverse_device_port)
-									.aria_label("기기 포트")
-									.disabled(self.busy),
-							),
-					)
-					.child(
-						div()
-							.flex_1()
-							.flex()
-							.flex_col()
-							.gap_1()
-							.child("PC 포트")
-							.child(
-								Input::new(&self.reverse_pc_port)
-									.aria_label("PC 포트")
-									.disabled(self.busy),
-							),
+						Input::new(&self.reverse_device_port)
+							.aria_label("기기 포트")
+							.disabled(self.busy),
 					),
 			)
 			.child(
 				div()
+					.flex_shrink_0()
 					.flex()
-					.gap_2()
+					.items_center()
+					.justify_center()
+					.size(px(36.))
 					.child(
-						Button::new("submit-reverse")
-							.primary()
-							.small()
-							.label(submit_label)
-							.disabled(self.busy)
-							.on_click(cx.listener(|view, _, _, cx| view.submit_reverse(cx))),
-					)
-					.when(self.reverse_editing.is_some(), |view| {
-						view.child(
-							Button::new("cancel-reverse-edit")
-								.ghost()
-								.small()
-								.label("새 매핑")
-								.disabled(self.busy)
-								.on_click(cx.listener(|view, _, window, cx| {
-									view.edit_reverse(None, window, cx)
-								})),
-						)
-					}),
+						svg()
+							.path("icons/arrow-right.svg")
+							.size(px(16.))
+							.text_color(colors.muted),
+					),
 			)
+			.child(
+				div()
+					.flex_1()
+					.min_w_0()
+					.flex()
+					.flex_col()
+					.gap_1()
+					.child(div().text_color(colors.muted).child("PC 포트"))
+					.child(
+						Input::new(&self.reverse_pc_port)
+							.aria_label("PC 포트")
+							.disabled(self.busy),
+					),
+			)
+			.child(
+				button("submit-reverse", ButtonTone::Primary, colors, cx)
+					.flex_shrink_0()
+					.label(submit_label)
+					.disabled(self.busy)
+					.on_click(cx.listener(|view, _, _, cx| view.submit_reverse(cx))),
+			)
+			.when(self.reverse_editing.is_some(), |view| {
+				view.child(
+					button("cancel-reverse-edit", ButtonTone::Plain, colors, cx)
+						.flex_shrink_0()
+						.label("새 매핑")
+						.disabled(self.busy)
+						.on_click(
+							cx.listener(|view, _, window, cx| view.edit_reverse(None, window, cx)),
+						),
+				)
+			})
 	}
 
 	fn render_rule(
@@ -179,6 +245,7 @@ impl DeviceManager {
 		let key = key.clone();
 		let prefix = if saved { "saved" } else { "active" };
 		let summary = format!("기기 {} → PC {}", rule.device_port, rule.pc_port);
+		let colors = Palette::new(cx);
 
 		div()
 			.flex()
@@ -188,7 +255,7 @@ impl DeviceManager {
 			.p_2()
 			.rounded_md()
 			.border_1()
-			.border_color(cx.theme().border)
+			.border_color(colors.line)
 			.child(
 				div()
 					.flex()
@@ -196,12 +263,7 @@ impl DeviceManager {
 					.gap_1()
 					.min_w_0()
 					.child(div().font_weight(FontWeight::SEMIBOLD).child(summary))
-					.child(
-						div()
-							.text_xs()
-							.text_color(cx.theme().muted_foreground)
-							.child(status),
-					),
+					.child(div().text_xs().text_color(colors.muted).child(status)),
 			)
 			.child(
 				div()
@@ -209,30 +271,38 @@ impl DeviceManager {
 					.gap_1()
 					.flex_shrink_0()
 					.child(
-						Button::new(format!("{prefix}-edit-{}", rule.device_port))
-							.ghost()
-							.small()
-							.label("수정")
-							.disabled(self.busy)
-							.on_click(cx.listener(move |view, _, window, cx| {
-								view.edit_reverse(Some(rule), window, cx)
-							})),
+						button(
+							format!("{prefix}-edit-{}", rule.device_port),
+							ButtonTone::Secondary,
+							colors,
+							cx,
+						)
+						.h(px(32.))
+						.label("수정")
+						.disabled(self.busy)
+						.on_click(cx.listener(
+							move |view, _, window, cx| view.edit_reverse(Some(rule), window, cx),
+						)),
 					)
 					.child(
-						Button::new(format!("{prefix}-delete-{}", rule.device_port))
-							.ghost()
-							.small()
-							.label("삭제")
-							.disabled(self.busy)
-							.on_click(cx.listener(move |view, _, _, cx| {
-								view.request(
-									Request::DeleteReverse {
-										device: key.clone(),
-										rule,
-									},
-									cx,
-								)
-							})),
+						button(
+							format!("{prefix}-delete-{}", rule.device_port),
+							ButtonTone::Plain,
+							colors,
+							cx,
+						)
+						.h(px(32.))
+						.label("삭제")
+						.disabled(self.busy)
+						.on_click(cx.listener(move |view, _, _, cx| {
+							view.request(
+								Request::DeleteReverse {
+									device: key.clone(),
+									rule,
+								},
+								cx,
+							)
+						})),
 					),
 			)
 	}
@@ -249,7 +319,14 @@ impl DeviceManager {
 	}
 
 	fn submit_reverse(&mut self, cx: &mut Context<Self>) {
-		let Some(device) = self.selected.clone() else {
+		if self.busy
+			|| self.panel != Panel::Reverse
+			|| self.selection.current != self.reverse_target
+		{
+			return;
+		}
+
+		let Some(device) = self.reverse_target.clone() else {
 			return;
 		};
 		let device_port = self.reverse_device_port.read(cx).value();
@@ -264,7 +341,7 @@ impl DeviceManager {
 
 		self.request(
 			Request::SaveReverse {
-				device,
+				device: device.clone(),
 				original: self.reverse_editing,
 				rule,
 			},
@@ -272,7 +349,7 @@ impl DeviceManager {
 		);
 
 		if self.busy {
-			self.reverse_pending = Some(rule);
+			self.reverse_pending = Some((device, rule));
 		}
 	}
 }

@@ -1,25 +1,25 @@
+mod details;
 mod forms;
+mod layout;
 mod reverse;
+mod theme;
 
+use std::collections::HashMap;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
-use gpui::prelude::FluentBuilder;
 use gpui::{
-	App, AppContext, ClipboardItem, Context, Div, Entity, FontWeight, InteractiveElement,
-	IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, svg,
+	App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, KeyBinding, Pixels,
+	ScrollHandle, Window,
 };
-use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::InputState;
-use gpui_component::{ActiveTheme, Disableable, Sizable};
 
-use crate::adb::Transport;
 use crate::inventory::{DeviceKey, DeviceRow, RowStatus};
 use crate::mirror;
-use crate::reconnect::{
-	Phase as ReconnectPhase, Progress as ReconnectProgress, Trigger as ReconnectTrigger,
-};
 use crate::reverse::Rule;
-use crate::worker::{self, Event, MirrorPhase, Request, Snapshot, WorkerChannels};
+use crate::worker::{self, Event, Request, Snapshot, WorkerChannels};
+
+gpui::actions!(device_manager, [BackToDevice]);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -42,10 +42,21 @@ struct Notice {
 	error: bool,
 }
 
+#[derive(Default)]
+struct Selection {
+	current: Option<DeviceKey>,
+	preferred: Option<DeviceKey>,
+}
+
+struct ListLayout {
+	height: Pixels,
+	selected: Option<(DeviceKey, usize)>,
+}
+
 pub(crate) struct DeviceManager {
 	worker: Option<Sender<Request>>,
 	snapshot: Snapshot,
-	selected: Option<DeviceKey>,
+	selection: Selection,
 	filter: Filter,
 	panel: Panel,
 	busy: bool,
@@ -62,7 +73,64 @@ pub(crate) struct DeviceManager {
 	reverse_device_port: Entity<InputState>,
 	reverse_pc_port: Entity<InputState>,
 	reverse_editing: Option<Rule>,
-	reverse_pending: Option<Rule>,
+	reverse_pending: Option<(DeviceKey, Rule)>,
+	reverse_target: Option<DeviceKey>,
+	alias_target: Option<DeviceKey>,
+	alias_drafts: HashMap<DeviceKey, String>,
+	root_focus: FocusHandle,
+	list_scrolls: [ScrollHandle; 3],
+	filter_changed: bool,
+	list_layout: Option<ListLayout>,
+	detail_scroll: ScrollHandle,
+	copied_serial: Option<String>,
+	copy_sequence: u64,
+}
+
+impl Filter {
+	fn scroll_index(self) -> usize {
+		match self {
+			Self::All => 0,
+			Self::Registered => 1,
+			Self::Online => 2,
+		}
+	}
+
+	fn includes(self, row: &DeviceRow) -> bool {
+		match self {
+			Self::All => true,
+			Self::Online => row.status == RowStatus::Online,
+			Self::Registered => row.registered,
+		}
+	}
+}
+
+impl Selection {
+	fn update(
+		&mut self,
+		rows: &[DeviceRow],
+		filter: Filter,
+		filter_changed: bool,
+	) -> Option<usize> {
+		let visible = || rows.iter().filter(|row| filter.includes(row)).enumerate();
+		let next = [&self.preferred, &self.current]
+			.into_iter()
+			.flatten()
+			.find_map(|key| visible().find(|(_, row)| row.key == *key))
+			.or_else(|| visible().next());
+		let reveal = if filter_changed {
+			next.map(|(index, _)| index)
+		} else {
+			None
+		};
+		self.current = next.map(|(_, row)| row.key.clone());
+
+		reveal
+	}
+
+	fn select(&mut self, key: &DeviceKey) {
+		self.preferred = Some(key.clone());
+		self.current = Some(key.clone());
+	}
 }
 
 impl DeviceManager {
@@ -125,7 +193,7 @@ impl DeviceManager {
 		Self {
 			worker,
 			snapshot: Snapshot::default(),
-			selected: None,
+			selection: Selection::default(),
 			filter: Filter::All,
 			panel: Panel::Details,
 			busy: false,
@@ -143,6 +211,16 @@ impl DeviceManager {
 			reverse_pc_port,
 			reverse_editing: None,
 			reverse_pending: None,
+			reverse_target: None,
+			alias_target: None,
+			alias_drafts: HashMap::new(),
+			root_focus: cx.focus_handle(),
+			list_scrolls: [(); 3].map(|()| ScrollHandle::new()),
+			filter_changed: false,
+			list_layout: None,
+			detail_scroll: ScrollHandle::new(),
+			copied_serial: None,
+			copy_sequence: 0,
 		}
 	}
 
@@ -155,8 +233,9 @@ impl DeviceManager {
 			Event::Operation(result) => {
 				self.busy = false;
 
-				if let Some(rule) = self.reverse_pending.take()
+				if let Some((device, rule)) = self.reverse_pending.take()
 					&& result.is_ok()
+					&& self.reverse_target.as_ref() == Some(&device)
 				{
 					self.reverse_editing = Some(rule);
 				}
@@ -191,17 +270,110 @@ impl DeviceManager {
 	}
 
 	fn select(&mut self, key: &DeviceKey, window: &mut Window, cx: &mut Context<Self>) {
-		if let Some(row) = self.snapshot.rows.iter().find(|row| row.key == *key) {
-			self.alias.update(cx, |state, cx| {
-				state.set_value(row.alias.clone(), window, cx)
-			});
-		}
-
-		self.selected = Some(key.clone());
+		self.selection.select(key);
 		self.open_panel(Panel::Details, window, cx);
 	}
 
+	fn sync_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let filter_changed = std::mem::take(&mut self.filter_changed);
+		let requested = self
+			.selection
+			.update(&self.snapshot.rows, self.filter, filter_changed);
+		self.keep_selected_visible(window.viewport_size().height, filter_changed, requested);
+
+		if self.panel == Panel::Reverse && self.selection.current != self.reverse_target {
+			self.open_panel(Panel::Details, window, cx);
+		}
+
+		if self.alias_target == self.selection.current {
+			return;
+		}
+
+		if let Some(previous) = self.alias_target.take() {
+			let alias = self.alias.read(cx).value().to_string();
+
+			if self
+				.snapshot
+				.rows
+				.iter()
+				.any(|row| row.key == previous && row.alias != alias)
+			{
+				self.alias_drafts.insert(previous, alias);
+			} else {
+				self.alias_drafts.remove(&previous);
+			}
+		}
+
+		if let Some(row) = self.selected_row() {
+			let alias = self
+				.alias_drafts
+				.get(&row.key)
+				.cloned()
+				.unwrap_or_else(|| row.alias.clone());
+			self.alias
+				.update(cx, |state, cx| state.set_value(alias, window, cx));
+		}
+
+		self.alias_target = self.selection.current.clone();
+		self.detail_scroll.set_offset(Default::default());
+	}
+
+	fn keep_selected_visible(
+		&mut self,
+		height: Pixels,
+		filter_changed: bool,
+		requested: Option<usize>,
+	) {
+		let scroll = &self.list_scrolls[self.filter.scroll_index()];
+		let selected = self.selection.current.as_ref().and_then(|key| {
+			self.snapshot
+				.rows
+				.iter()
+				.filter(|row| self.filter.includes(row))
+				.position(|row| row.key == *key)
+				.map(|index| (key.clone(), index))
+		});
+		let resized = !filter_changed
+			&& self
+				.list_layout
+				.as_ref()
+				.is_some_and(|previous| height < previous.height);
+		let requested = requested.or_else(|| {
+			if !resized {
+				return None;
+			}
+
+			let (current, index) = selected.as_ref()?;
+			let (previous, previous_index) = self.list_layout.as_ref()?.selected.as_ref()?;
+			let row = scroll.bounds_for_item(*previous_index)?;
+
+			(current == previous
+				&& intersects_list_viewport(row, scroll.bounds(), scroll.offset().y))
+			.then_some(*index)
+		});
+
+		if let Some(index) = requested {
+			scroll.scroll_to_item(index);
+		}
+
+		self.list_layout = Some(ListLayout { height, selected });
+	}
+
+	fn change_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+		if self.filter != filter {
+			self.filter = filter;
+			self.filter_changed = true;
+			cx.notify();
+		}
+	}
+
 	fn open_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+		if self.panel == panel {
+			cx.notify();
+
+			return;
+		}
+
 		if panel == Panel::Settings {
 			let path = self.snapshot.settings.adb_path.clone();
 			self.adb_path
@@ -223,6 +395,24 @@ impl DeviceManager {
 		}
 
 		self.panel = panel;
+		self.detail_scroll.set_offset(Default::default());
+
+		match panel {
+			Panel::Connect => self
+				.connect_address
+				.update(cx, |state, cx| state.focus(window, cx)),
+			Panel::Pair => self
+				.pair_address
+				.update(cx, |state, cx| state.focus(window, cx)),
+			Panel::Settings => self
+				.adb_path
+				.update(cx, |state, cx| state.focus(window, cx)),
+			Panel::Reverse => self
+				.reverse_device_port
+				.update(cx, |state, cx| state.focus(window, cx)),
+			Panel::Details => self.root_focus.focus(window, cx),
+		}
+
 		cx.notify();
 	}
 
@@ -231,671 +421,132 @@ impl DeviceManager {
 		cx.notify();
 	}
 
+	fn copy_serial(&mut self, serial: &str, cx: &mut Context<Self>) {
+		cx.write_to_clipboard(ClipboardItem::new_string(serial.to_owned()));
+		self.copied_serial = Some(serial.to_owned());
+		self.copy_sequence = self.copy_sequence.wrapping_add(1);
+		let sequence = self.copy_sequence;
+		let timer = cx.background_executor().timer(Duration::from_millis(1600));
+
+		cx.spawn(async move |view, cx| {
+			timer.await;
+			let _ = view.update(cx, |view, cx| {
+				if view.copy_sequence == sequence {
+					view.copied_serial = None;
+					cx.notify();
+				}
+			});
+		})
+		.detach();
+		cx.notify();
+	}
+
 	fn selected_row(&self) -> Option<&DeviceRow> {
-		let key = self.selected.as_ref()?;
+		let key = self.selection.current.as_ref()?;
 
 		self.snapshot.rows.iter().find(|row| &row.key == key)
 	}
+}
 
-	fn render_header(&self, cx: &mut Context<Self>) -> Div {
-		let online = self
-			.snapshot
-			.rows
-			.iter()
-			.filter(|row| row.status == RowStatus::Online)
-			.count();
-		let overview = if self.loading {
-			"기기를 검색하는 중입니다.".into()
-		} else {
-			format!("{}대 중 {}대 연결됨", self.snapshot.rows.len(), online)
-		};
+pub(crate) fn bind_keys(cx: &mut App) {
+	cx.bind_keys([KeyBinding::new(
+		"escape",
+		BackToDevice,
+		Some("DeviceWorkspace"),
+	)]);
+}
 
-		div()
-			.flex()
-			.items_center()
-			.justify_between()
-			.gap_4()
-			.px_6()
-			.py_5()
-			.border_b_1()
-			.border_color(cx.theme().border)
-			.child(
-				div()
-					.min_w_0()
-					.flex()
-					.flex_col()
-					.gap_1()
-					.child(
-						div()
-							.text_size(px(25.))
-							.font_weight(FontWeight::SEMIBOLD)
-							.child("기기 관리"),
-					)
-					.child(
-						div()
-							.text_sm()
-							.text_color(cx.theme().muted_foreground)
-							.child(overview),
-					),
-			)
-			.child(
-				div()
-					.flex()
-					.items_center()
-					.gap_2()
-					.child(
-						Button::new("refresh")
-							.label("새로 고침")
-							.disabled(self.busy)
-							.on_click(
-								cx.listener(|view, _, _, cx| view.request(Request::Refresh, cx)),
-							),
-					)
-					.child(
-						Button::new("connect-address")
-							.label("주소로 연결")
-							.on_click(cx.listener(|view, _, window, cx| {
-								view.open_panel(Panel::Connect, window, cx)
-							})),
-					)
-					.child(
-						Button::new("pair-device")
-							.primary()
-							.label("무선 페어링")
-							.on_click(cx.listener(|view, _, window, cx| {
-								view.open_panel(Panel::Pair, window, cx)
-							})),
-					),
-			)
-	}
+fn intersects_list_viewport(row: Bounds<Pixels>, viewport: Bounds<Pixels>, offset: Pixels) -> bool {
+	row.top() + offset < viewport.bottom() && row.bottom() + offset > viewport.top()
+}
 
-	fn render_navigation(&self, cx: &mut Context<Self>) -> Div {
-		let buttons = [
-			(Filter::All, "전체 기기"),
-			(Filter::Online, "연결된 기기"),
-			(Filter::Registered, "등록된 기기"),
+#[cfg(test)]
+mod tests {
+	use gpui::{Bounds, point, px, size};
+
+	use crate::inventory::{DeviceKey, DeviceRow, RowStatus};
+
+	use super::{Filter, Selection, intersects_list_viewport};
+
+	#[test]
+	fn keeps_explicit_selection_when_returning_to_a_filter() {
+		let rows = [
+			row("online", RowStatus::Online, false),
+			row("registered", RowStatus::Offline, true),
 		];
-		let buttons = buttons.into_iter().map(|(filter, label)| {
-			let button = Button::new(label).label(label).justify_start().w_full();
-			let button = if self.filter == filter && self.panel != Panel::Settings {
-				button.secondary()
-			} else {
-				button.ghost()
-			};
+		let mut selection = Selection::default();
+		selection.update(&rows, Filter::All, false);
+		assert_eq!(selection.current.as_ref(), Some(&rows[0].key));
 
-			button.on_click(cx.listener(move |view, _, window, cx| {
-				view.filter = filter;
-				view.open_panel(Panel::Details, window, cx);
-			}))
-		});
-
-		div()
-			.flex()
-			.flex_col()
-			.w(px(147.))
-			.flex_shrink_0()
-			.p_3()
-			.gap_1()
-			.bg(cx.theme().muted)
-			.border_r_1()
-			.border_color(cx.theme().border)
-			.children(buttons)
-			.child(div().flex_1())
-			.child(
-				Button::new("settings")
-					.ghost()
-					.label("설정")
-					.justify_start()
-					.w_full()
-					.on_click(cx.listener(|view, _, window, cx| {
-						view.open_panel(Panel::Settings, window, cx)
-					})),
-			)
+		selection.select(&rows[1].key);
+		selection.update(&rows, Filter::Online, true);
+		assert_eq!(selection.current.as_ref(), Some(&rows[0].key));
+		selection.update(&rows, Filter::All, true);
+		assert_eq!(selection.current.as_ref(), Some(&rows[1].key));
 	}
 
-	fn render_list(&self, cx: &mut Context<Self>) -> Div {
-		let rows: Vec<_> = self
-			.snapshot
-			.rows
-			.iter()
-			.filter(|row| match self.filter {
-				Filter::All => true,
-				Filter::Online => row.status == RowStatus::Online,
-				Filter::Registered => row.registered,
+	#[test]
+	fn falls_back_to_the_first_visible_device_when_snapshots_change() {
+		let first = row("one", RowStatus::Online, false);
+		let second = row("two", RowStatus::Offline, true);
+		let mut selection = Selection::default();
+		selection.select(&first.key);
+		selection.update(&[], Filter::All, false);
+		assert!(selection.current.is_none());
+
+		selection.update(std::slice::from_ref(&second), Filter::All, false);
+		assert_eq!(selection.current.as_ref(), Some(&second.key));
+		selection.update(&[first, second], Filter::Registered, true);
+		assert_eq!(selection.current, Some(DeviceKey::Usb("two".into())));
+	}
+
+	#[test]
+	fn reveals_the_restored_row_after_filter_change_without_repeating_on_refresh() {
+		let rows: Vec<_> = (0..12)
+			.map(|index| {
+				let status = if index == 0 {
+					RowStatus::Online
+				} else {
+					RowStatus::Offline
+				};
+
+				row(&format!("device-{index}"), status, true)
 			})
 			.collect();
-		let title = match self.filter {
-			Filter::All => "전체 기기",
-			Filter::Online => "연결된 기기",
-			Filter::Registered => "등록된 기기",
-		};
-		let empty = if self.loading {
-			"기기를 검색하는 중입니다."
-		} else if self.snapshot.adb_issue.is_some() {
-			"설정에서 ADB 실행 파일 경로를 확인해 주세요."
-		} else {
-			match self.filter {
-				Filter::All => "USB로 기기를 연결하거나 무선 페어링을 시작하세요.",
-				Filter::Online => "현재 연결된 기기가 없습니다.",
-				Filter::Registered => "기기를 선택해 등록하면 오프라인에서도 여기에 표시됩니다.",
-			}
-		};
+		let mut selection = Selection::default();
+		selection.select(&rows[11].key);
 
-		div()
-			.flex_1()
-			.min_w_0()
-			.min_h_0()
-			.flex()
-			.flex_col()
-			.gap_3()
-			.p_4()
-			.child(
-				div()
-					.flex()
-					.items_center()
-					.gap_2()
-					.child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-					.child(
-						div()
-							.text_sm()
-							.text_color(cx.theme().muted_foreground)
-							.child(rows.len().to_string()),
-					),
-			)
-			.child(
-				div()
-					.id("device-list")
-					.flex_1()
-					.min_h_0()
-					.overflow_y_scroll()
-					.child(
-						div()
-							.flex()
-							.flex_col()
-							.gap_2()
-							.when(rows.is_empty(), |view| {
-								view.child(
-									div()
-										.p_4()
-										.rounded_md()
-										.border_1()
-										.border_color(cx.theme().border)
-										.text_sm()
-										.text_color(cx.theme().muted_foreground)
-										.child(empty),
-								)
-							})
-							.children(rows.into_iter().map(|row| self.render_row(row, cx))),
-					),
-			)
+		assert_eq!(selection.update(&rows, Filter::Online, true), Some(0));
+		assert_eq!(selection.current.as_ref(), Some(&rows[0].key));
+		assert_eq!(selection.update(&rows, Filter::All, true), Some(11));
+		assert_eq!(selection.current.as_ref(), Some(&rows[11].key));
+		assert_eq!(selection.update(&rows, Filter::All, false), None);
+		assert_eq!(selection.update(&rows, Filter::Registered, true), Some(11));
+		assert_eq!(selection.update(&rows, Filter::Registered, false), None);
 	}
 
-	fn render_row(&self, row: &DeviceRow, cx: &mut Context<Self>) -> Button {
-		let selected = self.selected.as_ref() == Some(&row.key) && self.panel == Panel::Details;
-		let key = row.key.clone();
-		let transport = row.key.transport();
-		let summary = row.endpoint.map_or_else(
-			|| transport_label(transport).to_owned(),
-			|address| format!("{}  ·  {address}", transport_label(transport)),
-		);
-		let mut state_summary = row.identity_subtitle();
-		state_summary.push(&summary);
-		let summary = state_summary.join("  ·  ");
-		let row_id = format!("device-{:?}", row.key);
-		let button = Button::new(row_id).w_full().h(px(62.)).justify_start();
-		let button = if selected {
-			button.secondary()
-		} else {
-			button.ghost().border_1().border_color(cx.theme().border)
-		};
+	#[test]
+	fn checks_pre_resize_visibility_with_the_users_current_scroll_offset() {
+		let viewport = Bounds::new(point(px(0.), px(120.)), size(px(300.), px(440.)));
+		let row = Bounds::new(point(px(0.), px(650.)), size(px(300.), px(78.)));
 
-		button
-			.child(
-				div()
-					.flex()
-					.items_center()
-					.gap_3()
-					.w_full()
-					.min_w_0()
-					.child(
-						div()
-							.flex()
-							.items_center()
-							.justify_center()
-							.size(px(34.))
-							.flex_shrink_0()
-							.rounded_md()
-							.bg(cx.theme().muted)
-							.child(
-								svg()
-									.path(transport_icon(transport))
-									.size(px(16.))
-									.text_color(cx.theme().foreground),
-							),
-					)
-					.child(
-						div()
-							.flex_1()
-							.min_w_0()
-							.flex()
-							.flex_col()
-							.gap_1()
-							.child(
-								div()
-									.text_sm()
-									.font_weight(FontWeight::SEMIBOLD)
-									.truncate()
-									.child(row.title()),
-							)
-							.child(
-								div()
-									.text_xs()
-									.text_color(cx.theme().muted_foreground)
-									.truncate()
-									.child(summary),
-							),
-					)
-					.child(status_badge(row.status, cx)),
-			)
-			.on_click(cx.listener(move |view, _, window, cx| view.select(&key, window, cx)))
+		assert!(intersects_list_viewport(row, viewport, px(-180.)));
+		assert!(!intersects_list_viewport(row, viewport, px(-90.)));
+		assert!(!intersects_list_viewport(row, viewport, px(-608.)));
 	}
 
-	fn render_details(&self, cx: &mut Context<Self>) -> Div {
-		let Some(row) = self.selected_row() else {
-			return div()
-				.flex()
-				.flex_col()
-				.gap_2()
-				.child(
-					div()
-						.text_lg()
-						.font_weight(FontWeight::SEMIBOLD)
-						.child("기기 정보"),
-				)
-				.child(
-					div()
-						.text_sm()
-						.text_color(cx.theme().muted_foreground)
-						.child("목록에서 기기를 선택하세요."),
-				);
-		};
-		let serial = row.serial.clone().unwrap_or_else(|| row.key.identifier());
-		let address = row
-			.endpoint
-			.map_or_else(|| "—".to_owned(), |address| address.to_string());
-		let wifi = row.key.transport() == Transport::Wifi;
-
-		div()
-			.flex()
-			.flex_col()
-			.gap_4()
-			.child(
-				div()
-					.flex()
-					.flex_col()
-					.gap_2()
-					.child(
-						div()
-							.text_lg()
-							.font_weight(FontWeight::SEMIBOLD)
-							.child(row.title()),
-					)
-					.child(
-						div()
-							.flex()
-							.items_center()
-							.gap_2()
-							.child(status_badge(row.status, cx))
-							.when(row.registered, |view| {
-								view.child(
-									div()
-										.text_xs()
-										.text_color(cx.theme().muted_foreground)
-										.child("등록됨"),
-								)
-							}),
-					),
-			)
-			.child(
-				div()
-					.flex()
-					.flex_col()
-					.gap_2()
-					.text_sm()
-					.child(detail(
-						"연결 방식",
-						transport_label(row.key.transport()),
-						cx,
-					))
-					.when(wifi, |view| view.child(detail("연결 주소", address, cx)))
-					.child(detail("ADB 식별자", serial.clone(), cx))
-					.when_some(
-						row.product_name
-							.as_ref()
-							.filter(|name| *name != &row.title()),
-						|view, name| view.child(detail("제품명", name.clone(), cx)),
-					)
-					.when_some(
-						row.model_label().filter(|model| *model != row.title()),
-						|view, model| view.child(detail("모델 번호", model.to_owned(), cx)),
-					),
-			)
-			.when(row.status == RowStatus::Unauthorized, |view| {
-				view.child(
-					div()
-						.text_sm()
-						.text_color(cx.theme().warning)
-						.child("기기 화면에서 디버깅을 허용해 주세요."),
-				)
-			})
-			.when(row.manually_disconnected, |view| {
-				view.child(
-					div()
-						.text_sm()
-						.text_color(cx.theme().muted_foreground)
-						.child("이 기기에 대한 앱의 자동 재연결이 중지되었습니다."),
-				)
-			})
-			.when_some(
-				self.snapshot
-					.reconnect
-					.iter()
-					.find(|progress| progress.key == row.key),
-				|view, progress| view.child(render_reconnect_progress(progress, cx)),
-			)
-			.child(self.render_device_actions(row, serial, cx))
-			.child(self.render_mirror(row, cx))
-			.when(
-				row.registered
-					|| row.status == RowStatus::Online
-					|| !self.snapshot.settings.reverse.rules(&row.key).is_empty(),
-				|view| {
-					view.child(
-						Button::new("open-reverse").label("포트 매핑").on_click(
-							cx.listener(|view, _, window, cx| view.open_reverse(window, cx)),
-						),
-					)
-				},
-			)
-			.child(div().h_px().bg(cx.theme().border))
-			.child(self.render_registration(row.registered, row.key.clone(), cx))
-	}
-
-	fn render_mirror(&self, row: &DeviceRow, cx: &mut Context<Self>) -> Div {
-		let phase = self
-			.snapshot
-			.mirrors
-			.iter()
-			.find(|session| session.key == row.key)
-			.map(|session| session.phase);
-		let (label, enabled) = match phase {
-			Some(MirrorPhase::Starting) => ("미러링 시작 중", false),
-			Some(MirrorPhase::Running) => ("미러링 닫기", !self.busy),
-			Some(MirrorPhase::Closing) => ("미러링 종료 중", false),
-			None => ("미러링 열기", row.status == RowStatus::Online && !self.busy),
-		};
-		let key = row.key.clone();
-
-		div().flex().flex_col().gap_2()
-			.child(Button::new("mirror-toggle").primary().label(label).disabled(!enabled)
-				.on_click(cx.listener(move |view, _, _, cx| {
-					let request = if phase == Some(MirrorPhase::Running) { Request::StopMirror(key.clone()) }
-						else { Request::StartMirror(key.clone()) };
-					view.request(request, cx);
-				})))
-			.when(row.status == RowStatus::Online || phase.is_some(), |view| {
-				view.child(div().flex().flex_col().gap_1().p_2().rounded_md().bg(cx.theme().muted).text_xs()
-					.child(div().font_weight(FontWeight::SEMIBOLD).child("한글 전환  한/영 또는 Shift+Space"))
-					.child("전환 키는 기기 설정에 따라 달라집니다. 미러링 창에서 왼쪽 Alt+K로 물리 키보드 설정을 열고 삼성 키보드의 한국어 및 언어 전환 방법을 확인하세요.")
-					.child("붙여넣기  Ctrl+V 또는 왼쪽 Alt+V"))
-			})
-	}
-
-	fn render_device_actions(
-		&self,
-		row: &DeviceRow,
-		serial: String,
-		cx: &mut Context<Self>,
-	) -> Div {
-		let connect_key = row.key.clone();
-		let disconnect_key = row.key.clone();
-		let wifi = row.key.transport() == Transport::Wifi;
-		let can_resume = wifi && row.status == RowStatus::Online && row.manually_disconnected;
-		let can_connect = wifi
-			&& matches!(
-				row.status,
-				RowStatus::Offline | RowStatus::Disconnected | RowStatus::Discovered
-			);
-		let can_reconnect_usb = row.key.transport() == Transport::Usb
-			&& row.status == RowStatus::Offline
-			&& row.serial.is_some();
-
-		div()
-			.flex()
-			.flex_wrap()
-			.gap_2()
-			.when(can_connect || can_resume || can_reconnect_usb, |view| {
-				view.child(
-					Button::new("device-connect")
-						.primary()
-						.small()
-						.disabled(self.busy)
-						.label(if can_resume {
-							"재연결 허용"
-						} else if can_reconnect_usb {
-							"USB 재연결"
-						} else {
-							"연결"
-						})
-						.on_click(cx.listener(move |view, _, _, cx| {
-							view.request(Request::Connect(connect_key.clone()), cx)
-						})),
-				)
-			})
-			.when(wifi && row.serial.is_some(), |view| {
-				view.child(
-					Button::new("device-disconnect")
-						.small()
-						.label("연결 해제")
-						.disabled(self.busy)
-						.on_click(cx.listener(move |view, _, _, cx| {
-							view.request(Request::Disconnect(disconnect_key.clone()), cx)
-						})),
-				)
-			})
-			.child(
-				Button::new("copy-serial")
-					.ghost()
-					.small()
-					.label("식별자 복사")
-					.on_click(move |_, _, cx| {
-						cx.write_to_clipboard(ClipboardItem::new_string(serial.clone()))
-					}),
-			)
-	}
-
-	fn render_status_line(&self, cx: &mut Context<Self>) -> Div {
-		let errors = [
-			&self.snapshot.adb_issue,
-			&self.snapshot.discovery_issue,
-			&self.snapshot.storage_issue,
-			&self.snapshot.mirror_issue,
-		]
-		.into_iter()
-		.flatten();
-		let mut line = div()
-			.px_4()
-			.py_2()
-			.flex()
-			.flex_col()
-			.gap_1()
-			.border_t_1()
-			.border_color(cx.theme().border)
-			.text_xs();
-
-		for error in errors {
-			line = line.child(div().text_color(cx.theme().warning).child(error.clone()));
+	fn row(serial: &str, status: RowStatus, registered: bool) -> DeviceRow {
+		DeviceRow {
+			key: DeviceKey::Usb(serial.into()),
+			alias: String::new(),
+			model: None,
+			product_name: None,
+			serial: Some(serial.into()),
+			endpoint: None,
+			status,
+			registered,
+			manually_disconnected: false,
+			reconnect_authorized: false,
 		}
-
-		if let Some(notice) = &self.notice {
-			let color = if notice.error {
-				cx.theme().danger
-			} else {
-				cx.theme().success
-			};
-
-			return line.child(div().text_color(color).child(notice.text.clone()));
-		}
-
-		let status = if self.busy {
-			"ADB 작업을 처리하는 중입니다."
-		} else if self.loading {
-			"ADB 상태를 확인하는 중입니다."
-		} else if self.snapshot.adb_issue.is_some() {
-			"ADB 사용 불가"
-		} else if self.snapshot.settings.auto_reconnect {
-			"등록된 무선 기기 자동 재연결 켜짐"
-		} else {
-			"등록된 무선 기기 자동 재연결 꺼짐"
-		};
-
-		line.child(div().text_color(cx.theme().muted_foreground).child(status))
-	}
-}
-
-impl Render for DeviceManager {
-	fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-		let panel = match self.panel {
-			Panel::Details => self.render_details(cx),
-			Panel::Pair => self.render_pair(cx),
-			Panel::Connect => self.render_connect(cx),
-			Panel::Settings => self.render_settings(cx),
-			Panel::Reverse => self.render_reverse(cx),
-		};
-
-		div()
-			.size_full()
-			.flex()
-			.flex_col()
-			.overflow_hidden()
-			.text_sm()
-			.bg(cx.theme().background)
-			.text_color(cx.theme().foreground)
-			.child(self.render_header(cx))
-			.child(
-				div()
-					.flex_1()
-					.min_h_0()
-					.flex()
-					.child(self.render_navigation(cx))
-					.child(self.render_list(cx))
-					.child(
-						div()
-							.id("details-panel")
-							.w(px(if self.panel == Panel::Reverse {
-								415.
-							} else {
-								328.
-							}))
-							.flex_shrink_0()
-							.min_h_0()
-							.overflow_y_scroll()
-							.border_l_1()
-							.border_color(cx.theme().border)
-							.p_4()
-							.child(panel),
-					),
-			)
-			.child(self.render_status_line(cx))
-	}
-}
-
-fn status_badge(status: RowStatus, cx: &Context<DeviceManager>) -> Div {
-	let (label, color) = match status {
-		RowStatus::Online => ("연결됨", cx.theme().success),
-		RowStatus::Offline => ("오프라인", cx.theme().muted_foreground),
-		RowStatus::Unauthorized => ("승인 필요", cx.theme().warning),
-		RowStatus::Restricted => ("제한 상태", cx.theme().warning),
-		RowStatus::Disconnected => ("연결 해제", cx.theme().muted_foreground),
-		RowStatus::Discovered => ("검색됨", cx.theme().info),
-		RowStatus::Unknown => ("확인 불가", cx.theme().muted_foreground),
-	};
-
-	div()
-		.flex()
-		.items_center()
-		.flex_shrink_0()
-		.gap_1()
-		.px_2()
-		.py_1()
-		.rounded_full()
-		.bg(color.opacity(0.12))
-		.text_color(color)
-		.text_xs()
-		.child(div().size(px(5.)).rounded_full().bg(color))
-		.child(label)
-}
-
-fn detail(label: &'static str, value: impl IntoElement, cx: &Context<DeviceManager>) -> Div {
-	div()
-		.flex()
-		.flex_col()
-		.gap_1()
-		.child(
-			div()
-				.text_xs()
-				.text_color(cx.theme().muted_foreground)
-				.child(label),
-		)
-		.child(div().text_sm().child(value))
-}
-
-fn transport_label(transport: Transport) -> &'static str {
-	match transport {
-		Transport::Usb => "USB",
-		Transport::Wifi => "Wi-Fi",
-		Transport::Emulator => "에뮬레이터",
-	}
-}
-
-fn render_reconnect_progress(progress: &ReconnectProgress, cx: &Context<DeviceManager>) -> Div {
-	let count = format!("자동 재연결 {} / {}회", progress.used, progress.limit);
-	let status = match progress.phase {
-		ReconnectPhase::Ready => "다음 재연결을 준비 중입니다.",
-		ReconnectPhase::WaitingToRetry => "다음 시도까지 대기 중입니다.",
-		ReconnectPhase::WaitingForAddress => "기기의 무선 연결 주소를 찾는 중입니다.",
-		ReconnectPhase::WaitingForAdb => "ADB가 응답할 때까지 대기 중입니다.",
-		ReconnectPhase::WaitingForAuthorization => "기기에서 디버깅 연결을 승인해 주세요.",
-		ReconnectPhase::Restricted => "기기가 제한된 상태여서 자동 재연결을 대기 중입니다.",
-		ReconnectPhase::Exhausted => "이번 자동 재연결 시도 횟수를 모두 사용했습니다.",
-	};
-	let trigger = match progress.trigger {
-		Some(ReconnectTrigger::AddressChanged) => {
-			Some("연결 주소 변경을 감지해 재시도를 시작했습니다.")
-		}
-		Some(ReconnectTrigger::Rediscovered) => {
-			Some("mDNS에서 기기를 다시 발견해 재시도를 시작했습니다.")
-		}
-		None => None,
-	};
-
-	div().flex().flex_col().gap_1().p_2().rounded_md().bg(cx.theme().muted).text_sm()
-		.child(div().font_weight(FontWeight::SEMIBOLD).child(count))
-		.child(status)
-		.when_some(trigger, |view, trigger| view.child(div().text_xs().text_color(cx.theme().muted_foreground).child(trigger)))
-		.when_some(progress.error.as_ref(), |view, error| {
-			view.child(div().text_xs().text_color(cx.theme().warning).child(format!("최근 실패  {error}")))
-		})
-		.when(progress.phase == ReconnectPhase::Exhausted, |view| {
-			view.child(div().text_xs().text_color(cx.theme().muted_foreground)
-				.child("기기의 무선 디버깅과 연결 주소를 확인한 뒤 아래의 ‘연결’ 또는 상단의 ‘주소로 연결’을 사용하세요."))
-		})
-}
-
-fn transport_icon(transport: Transport) -> &'static str {
-	match transport {
-		Transport::Usb => "icons/usb.svg",
-		Transport::Wifi => "icons/wifi.svg",
-		Transport::Emulator => "icons/monitor.svg",
 	}
 }
