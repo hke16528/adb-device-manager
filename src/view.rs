@@ -4,8 +4,8 @@ use std::sync::mpsc::Sender;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-	AppContext, ClipboardItem, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
-	ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, svg,
+	App, AppContext, ClipboardItem, Context, Div, Entity, FontWeight, InteractiveElement,
+	IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, svg,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::InputState;
@@ -13,7 +13,8 @@ use gpui_component::{ActiveTheme, Disableable, Sizable};
 
 use crate::adb::Transport;
 use crate::inventory::{DeviceKey, DeviceRow, RowStatus};
-use crate::worker::{self, Event, Request, Snapshot};
+use crate::mirror;
+use crate::worker::{self, Event, MirrorPhase, Request, Snapshot, WorkerChannels};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -50,6 +51,8 @@ pub(crate) struct DeviceManager {
 	alias: Entity<InputState>,
 	adb_path: Entity<InputState>,
 	auto_reconnect: bool,
+	scrcpy_path: Entity<InputState>,
+	always_on_top: bool,
 }
 
 impl DeviceManager {
@@ -65,9 +68,27 @@ impl DeviceManager {
 		});
 		let alias = cx.new(|cx| InputState::new(window, cx).placeholder("별칭 (선택 사항)"));
 		let adb_path = cx.new(|cx| InputState::new(window, cx).placeholder("PATH에서 자동 검색"));
+		let scrcpy_path =
+			cx.new(|cx| InputState::new(window, cx).placeholder("PATH에서 자동 검색"));
 
 		let (worker, notice) = match worker::start() {
-			Ok((worker, events)) => {
+			Ok(WorkerChannels {
+				requests,
+				events,
+				mirror,
+			}) => {
+				App::on_app_quit(cx, move |_| {
+					let (done, completion) = async_channel::bounded(1);
+					let pending = mirror.send(mirror::Command::Shutdown(done)).is_ok();
+
+					async move {
+						if pending {
+							let _ = completion.recv().await;
+						}
+					}
+				})
+				.detach();
+
 				cx.spawn(async move |view, cx| {
 					while let Ok(event) = events.recv().await {
 						if view.update(cx, |view, cx| view.receive(event, cx)).is_err() {
@@ -77,7 +98,7 @@ impl DeviceManager {
 				})
 				.detach();
 
-				(Some(worker), None)
+				(Some(requests), None)
 			}
 			Err(error) => (
 				None,
@@ -104,6 +125,8 @@ impl DeviceManager {
 			alias,
 			adb_path,
 			auto_reconnect: true,
+			scrcpy_path,
+			always_on_top: false,
 		}
 	}
 
@@ -111,7 +134,7 @@ impl DeviceManager {
 		match event {
 			Event::Snapshot(snapshot) => {
 				self.loading = false;
-				self.snapshot = snapshot;
+				self.snapshot = *snapshot;
 			}
 			Event::Operation(result) => {
 				self.busy = false;
@@ -161,6 +184,10 @@ impl DeviceManager {
 			self.adb_path
 				.update(cx, |state, cx| state.set_value(path, window, cx));
 			self.auto_reconnect = self.snapshot.settings.auto_reconnect;
+			let scrcpy_path = self.snapshot.settings.mirror.executable.clone();
+			self.scrcpy_path
+				.update(cx, |state, cx| state.set_value(scrcpy_path, window, cx));
+			self.always_on_top = self.snapshot.settings.mirror.always_on_top;
 		}
 
 		if self.panel == Panel::Pair && panel != Panel::Pair {
@@ -533,8 +560,39 @@ impl DeviceManager {
 				)
 			})
 			.child(self.render_device_actions(row, serial, cx))
+			.child(self.render_mirror(row, cx))
 			.child(div().h_px().bg(cx.theme().border))
 			.child(self.render_registration(row.registered, row.key.clone(), cx))
+	}
+
+	fn render_mirror(&self, row: &DeviceRow, cx: &mut Context<Self>) -> Div {
+		let phase = self
+			.snapshot
+			.mirrors
+			.iter()
+			.find(|session| session.key == row.key)
+			.map(|session| session.phase);
+		let (label, enabled) = match phase {
+			Some(MirrorPhase::Starting) => ("미러링 시작 중", false),
+			Some(MirrorPhase::Running) => ("미러링 닫기", !self.busy),
+			Some(MirrorPhase::Closing) => ("미러링 종료 중", false),
+			None => ("미러링 열기", row.status == RowStatus::Online && !self.busy),
+		};
+		let key = row.key.clone();
+
+		div().flex().flex_col().gap_2()
+			.child(Button::new("mirror-toggle").primary().label(label).disabled(!enabled)
+				.on_click(cx.listener(move |view, _, _, cx| {
+					let request = if phase == Some(MirrorPhase::Running) { Request::StopMirror(key.clone()) }
+						else { Request::StartMirror(key.clone()) };
+					view.request(request, cx);
+				})))
+			.when(row.status == RowStatus::Online || phase.is_some(), |view| {
+				view.child(div().flex().flex_col().gap_1().p_2().rounded_md().bg(cx.theme().muted).text_xs()
+					.child(div().font_weight(FontWeight::SEMIBOLD).child("한글 전환  Shift+Space"))
+					.child("전환 키는 기기 설정에 따라 달라집니다. 미러링 창에서 왼쪽 Alt+K로 물리 키보드 설정을 열고 삼성 키보드의 한국어 및 언어 전환 방법을 확인하세요.")
+					.child("붙여넣기  Ctrl+V 또는 왼쪽 Alt+V"))
+			})
 	}
 
 	fn render_device_actions(
@@ -605,6 +663,7 @@ impl DeviceManager {
 			&self.snapshot.adb_issue,
 			&self.snapshot.discovery_issue,
 			&self.snapshot.storage_issue,
+			&self.snapshot.mirror_issue,
 		]
 		.into_iter()
 		.flatten();

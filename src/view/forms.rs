@@ -92,6 +92,23 @@ impl DeviceManager {
 						cx.notify();
 					})),
 			)
+			.child(field("scrcpy 실행 파일", &self.scrcpy_path, self.busy))
+			.child(
+				div()
+					.text_sm()
+					.text_color(cx.theme().muted_foreground)
+					.child("비워 두면 시스템 PATH에서 scrcpy를 찾습니다."),
+			)
+			.child(
+				Switch::new("mirror-always-on-top")
+					.label("새 미러링 창을 항상 위에 표시")
+					.checked(self.always_on_top)
+					.disabled(self.busy)
+					.on_change(cx.listener(|view, checked: &bool, _, cx| {
+						view.always_on_top = *checked;
+						cx.notify();
+					})),
+			)
 			.child(
 				Button::new("save-settings")
 					.primary()
@@ -99,10 +116,13 @@ impl DeviceManager {
 					.disabled(self.busy)
 					.on_click(cx.listener(|view, _, _, cx| {
 						let adb_path = view.adb_path.read(cx).value().to_string();
+						let scrcpy_path = view.scrcpy_path.read(cx).value().to_string();
 						view.request(
 							Request::SaveSettings {
 								adb_path,
 								auto_reconnect: view.auto_reconnect,
+								scrcpy_path,
+								always_on_top: view.always_on_top,
 							},
 							cx,
 						);

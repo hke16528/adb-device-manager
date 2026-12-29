@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::inventory::Registration;
+use crate::mirror::MirrorSettings;
 
 const SETTINGS_VERSION: u32 = 1;
 
@@ -16,6 +17,7 @@ pub(crate) struct Settings {
 	pub(crate) adb_path: String,
 	pub(crate) auto_reconnect: bool,
 	pub(crate) devices: Vec<Registration>,
+	pub(crate) mirror: MirrorSettings,
 }
 
 pub(crate) struct SettingsStore {
@@ -30,6 +32,7 @@ impl Default for Settings {
 			adb_path: String::new(),
 			auto_reconnect: true,
 			devices: Vec::new(),
+			mirror: MirrorSettings::default(),
 		}
 	}
 }

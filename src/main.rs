@@ -2,6 +2,7 @@
 
 mod adb;
 mod inventory;
+mod mirror;
 mod reconnect;
 mod settings;
 mod view;

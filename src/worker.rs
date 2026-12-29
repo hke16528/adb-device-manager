@@ -8,10 +8,14 @@ use async_channel::{Receiver as EventReceiver, Sender as EventSender};
 
 use crate::adb::{Adb, Device, DeviceState, Service, ServiceKind, Transport, parse_endpoint};
 use crate::inventory::{DeviceKey, DeviceRow, Registration, RowStatus, device_rows};
+use crate::mirror::{
+	self, Controller as MirrorController, Launch as MirrorLaunch, Update as MirrorUpdate,
+};
 use crate::reconnect::Reconnect;
 use crate::settings::{Settings, SettingsStore};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MIRROR_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 pub(crate) enum Request {
 	Refresh,
@@ -27,14 +31,18 @@ pub(crate) enum Request {
 		alias: String,
 	},
 	Forget(DeviceKey),
+	StartMirror(DeviceKey),
+	StopMirror(DeviceKey),
 	SaveSettings {
 		adb_path: String,
 		auto_reconnect: bool,
+		scrcpy_path: String,
+		always_on_top: bool,
 	},
 }
 
 pub(crate) enum Event {
-	Snapshot(Snapshot),
+	Snapshot(Box<Snapshot>),
 	Operation(Result<String, String>),
 }
 
@@ -46,6 +54,27 @@ pub(crate) struct Snapshot {
 	pub(crate) adb_issue: Option<String>,
 	pub(crate) discovery_issue: Option<String>,
 	pub(crate) storage_issue: Option<String>,
+	pub(crate) mirrors: Vec<MirrorSession>,
+	pub(crate) mirror_issue: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MirrorPhase {
+	Starting,
+	Running,
+	Closing,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MirrorSession {
+	pub(crate) key: DeviceKey,
+	pub(crate) phase: MirrorPhase,
+}
+
+pub(crate) struct WorkerChannels {
+	pub(crate) requests: Sender<Request>,
+	pub(crate) events: EventReceiver<Event>,
+	pub(crate) mirror: Sender<mirror::Command>,
 }
 
 struct Worker {
@@ -57,10 +86,13 @@ struct Worker {
 	discovery_issue: Option<String>,
 	storage_issue: Option<String>,
 	reconnect: Reconnect,
+	mirror: MirrorController,
+	mirrors: Vec<MirrorSession>,
+	mirror_issue: Option<String>,
 }
 
 impl Worker {
-	fn new() -> Self {
+	fn new(mirror: MirrorController) -> Self {
 		let (store, settings, storage_issue) = match SettingsStore::open() {
 			Ok((store, settings)) => (Some(store), settings, None),
 			Err(error) => (None, Settings::default(), Some(error)),
@@ -75,6 +107,9 @@ impl Worker {
 			discovery_issue: None,
 			storage_issue,
 			reconnect: Reconnect::default(),
+			mirror,
+			mirrors: Vec::new(),
+			mirror_issue: None,
 		}
 	}
 
@@ -84,23 +119,40 @@ impl Worker {
 
 		loop {
 			let delay = next_poll.saturating_duration_since(Instant::now());
+			let delay = if self.mirrors.is_empty() {
+				delay
+			} else {
+				delay.min(MIRROR_POLL_INTERVAL)
+			};
 			let operation = match requests.recv_timeout(delay) {
-				Ok(request) => Some(self.handle(request)),
+				Ok(request) => {
+					let result = self.handle(request);
+					next_poll = Instant::now() + POLL_INTERVAL;
+
+					Some(result)
+				}
 				Err(RecvTimeoutError::Timeout) => {
-					self.refresh();
-					self.retry_connection();
+					if Instant::now() >= next_poll {
+						self.refresh();
+						self.retry_connection();
+						next_poll = Instant::now() + POLL_INTERVAL;
+					}
+
 					None
 				}
 				Err(RecvTimeoutError::Disconnected) => return,
 			};
-			next_poll = Instant::now() + POLL_INTERVAL;
+			self.poll_mirrors();
 
 			let snapshot = self.snapshot();
 
 			if previous.as_ref() != Some(&snapshot) || operation.is_some() {
 				previous = Some(snapshot.clone());
 
-				if events.send_blocking(Event::Snapshot(snapshot)).is_err() {
+				if events
+					.send_blocking(Event::Snapshot(Box::new(snapshot)))
+					.is_err()
+				{
 					return;
 				}
 			}
@@ -128,10 +180,14 @@ impl Worker {
 			Request::Disconnect(key) => self.disconnect(&key),
 			Request::Register { key, alias } => self.register(&key, alias),
 			Request::Forget(key) => self.forget(&key),
+			Request::StartMirror(key) => self.start_mirror(&key),
+			Request::StopMirror(key) => self.stop_mirror(&key),
 			Request::SaveSettings {
 				adb_path,
 				auto_reconnect,
-			} => self.save_settings(adb_path, auto_reconnect),
+				scrcpy_path,
+				always_on_top,
+			} => self.save_settings(adb_path, auto_reconnect, scrcpy_path, always_on_top),
 		}
 	}
 
@@ -403,8 +459,15 @@ impl Worker {
 		self.saved_notice("기기 등록을 삭제했습니다.")
 	}
 
-	fn save_settings(&mut self, adb_path: String, auto_reconnect: bool) -> Result<String, String> {
+	fn save_settings(
+		&mut self,
+		adb_path: String,
+		auto_reconnect: bool,
+		scrcpy_path: String,
+		always_on_top: bool,
+	) -> Result<String, String> {
 		let adb_path = adb_path.trim();
+		let scrcpy_path = scrcpy_path.trim();
 
 		if !adb_path.is_empty() {
 			let path = Path::new(adb_path);
@@ -424,16 +487,103 @@ impl Worker {
 			Adb::new(adb_path).devices()?;
 		}
 
+		if !scrcpy_path.is_empty() && mirror::resolve_executable(scrcpy_path, "scrcpy").is_none() {
+			return Err("scrcpy 실행 파일의 전체 경로를 입력해 주세요.".into());
+		}
+
 		if self.settings.adb_path != adb_path || self.settings.auto_reconnect != auto_reconnect {
 			self.reconnect.clear();
 		}
 
 		self.settings.adb_path = adb_path.to_owned();
 		self.settings.auto_reconnect = auto_reconnect;
+		self.settings.mirror.executable = scrcpy_path.to_owned();
+		self.settings.mirror.always_on_top = always_on_top;
 		self.persist();
 		self.refresh();
 
 		self.saved_notice("설정을 저장했습니다.")
+	}
+
+	fn start_mirror(&mut self, key: &DeviceKey) -> Result<String, String> {
+		if self.mirrors.iter().any(|session| session.key == *key) {
+			return Err("선택한 기기의 미러링이 이미 열려 있거나 시작 중입니다.".into());
+		}
+
+		self.refresh_devices();
+
+		let row = self
+			.find_row(key)
+			.filter(|row| row.status == RowStatus::Online)
+			.ok_or("ADB에 연결된 기기를 선택해 주세요.")?;
+		let title = row
+			.title()
+			.chars()
+			.filter(|character| !character.is_control())
+			.take(60)
+			.collect::<String>();
+		let serial = row.serial.ok_or("기기의 ADB 식별자를 찾을 수 없습니다.")?;
+		let adb_path = mirror::resolve_executable(&self.settings.adb_path, "adb")
+			.ok_or("미러링에서 사용할 ADB 경로를 설정해 주세요.")?;
+		let executable = mirror::resolve_executable(&self.settings.mirror.executable, "scrcpy")
+			.ok_or("설정에서 scrcpy.exe 경로를 지정해 주세요.")?;
+
+		self.mirror.send(mirror::Command::Launch(MirrorLaunch {
+			key: key.clone(),
+			serial,
+			title: format!("{title} · 미러링"),
+			adb_path,
+			executable,
+			always_on_top: self.settings.mirror.always_on_top,
+			placement: self.settings.mirror.placement(key),
+		}))?;
+		self.mirrors.push(MirrorSession {
+			key: key.clone(),
+			phase: MirrorPhase::Starting,
+		});
+		self.mirror_issue = None;
+
+		Ok("선택한 기기의 미러링을 시작합니다.".into())
+	}
+
+	fn stop_mirror(&mut self, key: &DeviceKey) -> Result<String, String> {
+		let session = self
+			.mirrors
+			.iter_mut()
+			.find(|session| session.key == *key)
+			.ok_or("선택한 기기의 미러링 창을 찾을 수 없습니다.")?;
+		self.mirror.send(mirror::Command::Close(key.clone()))?;
+		session.phase = MirrorPhase::Closing;
+
+		Ok("미러링 창을 닫는 중입니다.".into())
+	}
+
+	fn poll_mirrors(&mut self) {
+		let mut changed = false;
+
+		while let Ok(update) = self.mirror.updates.try_recv() {
+			match update {
+				MirrorUpdate::Started(key) => {
+					if let Some(session) =
+						self.mirrors.iter_mut().find(|session| session.key == key)
+						&& session.phase == MirrorPhase::Starting
+					{
+						session.phase = MirrorPhase::Running;
+					}
+				}
+				MirrorUpdate::Placement(key, placement) => {
+					changed |= self.settings.mirror.remember(key, placement);
+				}
+				MirrorUpdate::Closed(key, error) => {
+					self.mirrors.retain(|session| session.key != key);
+					self.mirror_issue = error;
+				}
+			}
+		}
+
+		if changed {
+			self.persist();
+		}
 	}
 
 	fn retry_connection(&mut self) {
@@ -536,18 +686,26 @@ impl Worker {
 			adb_issue: self.adb_issue.clone(),
 			discovery_issue: self.discovery_issue.clone(),
 			storage_issue: self.storage_issue.clone(),
+			mirrors: self.mirrors.clone(),
+			mirror_issue: self.mirror_issue.clone(),
 		}
 	}
 }
 
-pub(crate) fn start() -> std::io::Result<(Sender<Request>, EventReceiver<Event>)> {
+pub(crate) fn start() -> std::io::Result<WorkerChannels> {
 	let (request_tx, request_rx) = mpsc::channel();
 	let (event_tx, event_rx) = async_channel::unbounded();
+	let mirror = MirrorController::start()?;
+	let mirror_tx = mirror.sender();
 	thread::Builder::new()
 		.name("adb-worker".into())
-		.spawn(move || Worker::new().run(request_rx, event_tx))?;
+		.spawn(move || Worker::new(mirror).run(request_rx, event_tx))?;
 
-	Ok((request_tx, event_rx))
+	Ok(WorkerChannels {
+		requests: request_tx,
+		events: event_rx,
+		mirror: mirror_tx,
+	})
 }
 
 pub(crate) fn endpoint_from_input(input: &str) -> Result<SocketAddr, String> {
