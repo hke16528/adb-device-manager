@@ -5,6 +5,8 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::device_model::{known_product_name, normalize, parse_product_name};
+
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_SERVICE: &str = "_adb-tls-connect._tcp";
@@ -31,6 +33,8 @@ pub(crate) struct Device {
 	pub(crate) state: DeviceState,
 	pub(crate) transport: Transport,
 	pub(crate) model: Option<String>,
+	pub(crate) product_name: Option<String>,
+	pub(crate) transport_id: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,6 +143,13 @@ impl<'a> Adb<'a> {
 		self.run(&["-s", serial, "reconnect"], None, COMMAND_TIMEOUT)?;
 
 		Ok(())
+	}
+
+	pub(crate) fn product_name(&self, serial: &str) -> Result<Option<String>, String> {
+		let output = self.run(&["-s", serial, "shell",
+			"getprop ro.product.marketname; getprop ro.product.vendor.marketname; getprop ro.vendor.product.marketname"], None, COMMAND_TIMEOUT)?;
+
+		Ok(parse_product_name(&output))
 	}
 
 	fn run(&self, args: &[&str], input: Option<&str>, timeout: Duration) -> Result<String, String> {
@@ -297,14 +308,24 @@ fn parse_devices(output: &str) -> Vec<Device> {
 				Transport::Usb
 			};
 			let model = fields
+				.clone()
 				.find_map(|field| field.strip_prefix("model:"))
-				.map(|model| model.replace('_', " "));
+				.map(normalize);
+			let product_name = model
+				.as_deref()
+				.and_then(known_product_name)
+				.map(str::to_owned);
+			let transport_id = fields
+				.find_map(|field| field.strip_prefix("transport_id:"))
+				.and_then(|id| id.parse().ok());
 
 			Some(Device {
 				serial: serial.into(),
 				state,
 				transport,
 				model,
+				product_name,
+				transport_id,
 			})
 		})
 		.collect()

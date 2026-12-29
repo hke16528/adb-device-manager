@@ -411,6 +411,9 @@ impl DeviceManager {
 			|| transport_label(transport).to_owned(),
 			|address| format!("{}  ·  {address}", transport_label(transport)),
 		);
+		let mut state_summary = row.identity_subtitle();
+		state_summary.push(&summary);
+		let summary = state_summary.join("  ·  ");
 		let row_id = format!("device-{:?}", row.key);
 		let button = Button::new(row_id).w_full().h(px(62.)).justify_start();
 		let button = if selected {
@@ -539,9 +542,16 @@ impl DeviceManager {
 					))
 					.when(wifi, |view| view.child(detail("연결 주소", address, cx)))
 					.child(detail("ADB 식별자", serial.clone(), cx))
-					.when_some(row.model.as_ref(), |view, model| {
-						view.child(detail("모델", model.clone(), cx))
-					}),
+					.when_some(
+						row.product_name
+							.as_ref()
+							.filter(|name| *name != &row.title()),
+						|view, name| view.child(detail("제품명", name.clone(), cx)),
+					)
+					.when_some(
+						row.model_label().filter(|model| *model != row.title()),
+						|view, model| view.child(detail("모델 번호", model.to_owned(), cx)),
+					),
 			)
 			.when(row.status == RowStatus::Unauthorized, |view| {
 				view.child(

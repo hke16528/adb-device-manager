@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -89,6 +90,12 @@ struct Worker {
 	mirror: MirrorController,
 	mirrors: Vec<MirrorSession>,
 	mirror_issue: Option<String>,
+	product_names: HashMap<String, ProductName>,
+}
+
+struct ProductName {
+	transport_id: Option<u64>,
+	name: Option<String>,
 }
 
 impl Worker {
@@ -110,6 +117,7 @@ impl Worker {
 			mirror,
 			mirrors: Vec::new(),
 			mirror_issue: None,
+			product_names: HashMap::new(),
 		}
 	}
 
@@ -217,13 +225,46 @@ impl Worker {
 
 	fn refresh_devices(&mut self) {
 		match self.adb().devices() {
-			Ok(devices) => {
+			Ok(mut devices) => {
+				self.fill_product_names(&mut devices);
 				self.devices = devices;
 				self.adb_issue = None;
 			}
 			Err(error) => {
 				self.devices.clear();
 				self.adb_issue = Some(error);
+			}
+		}
+	}
+
+	fn fill_product_names(&mut self, devices: &mut [Device]) {
+		self.product_names.retain(|serial, cached| {
+			devices.iter().any(|device| {
+				device.state == DeviceState::Online
+					&& device.serial == *serial
+					&& device.transport_id == cached.transport_id
+			})
+		});
+		let mut queried = false;
+
+		for device in devices {
+			if device.state != DeviceState::Online || device.product_name.is_some() {
+				continue;
+			}
+
+			if let Some(cached) = self.product_names.get(&device.serial) {
+				device.product_name = cached.name.clone();
+			} else if !queried {
+				let name = self.adb().product_name(&device.serial).ok().flatten();
+				device.product_name = name.clone();
+				self.product_names.insert(
+					device.serial.clone(),
+					ProductName {
+						transport_id: device.transport_id,
+						name,
+					},
+				);
+				queried = true;
 			}
 		}
 	}
@@ -241,7 +282,11 @@ impl Worker {
 				.clone()
 				.any(|device| device.state == DeviceState::Online);
 			let model = matching_devices
+				.clone()
 				.filter_map(|device| device.model.as_ref())
+				.next();
+			let product_name = matching_devices
+				.filter_map(|device| device.product_name.as_ref())
 				.next();
 
 			if let Some(endpoint) = endpoint
@@ -260,6 +305,13 @@ impl Worker {
 
 			if online && !record.reconnect_authorized {
 				record.reconnect_authorized = true;
+				changed = true;
+			}
+
+			if let Some(name) = product_name
+				&& record.product_name.as_ref() != Some(name)
+			{
+				record.product_name = Some(name.clone());
 				changed = true;
 			}
 		}
@@ -609,6 +661,7 @@ impl Worker {
 				key: key.clone(),
 				alias: String::new(),
 				model: None,
+				product_name: None,
 				endpoint,
 				manually_disconnected: false,
 				reconnect_authorized: false,

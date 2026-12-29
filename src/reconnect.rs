@@ -159,6 +159,7 @@ mod tests {
 			key: DeviceKey::Wifi("adb-device".into()),
 			alias: String::new(),
 			model: None,
+			product_name: None,
 			serial: None,
 			endpoint: Some("192.168.0.1:11111".parse().unwrap()),
 			status: RowStatus::Offline,

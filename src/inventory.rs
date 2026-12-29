@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::adb::{Device, DeviceState, Service, ServiceKind, Transport};
+use crate::device_model::{distinct_model, known_product_name, normalize};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +30,8 @@ pub(crate) struct Registration {
 	pub(crate) key: DeviceKey,
 	pub(crate) alias: String,
 	pub(crate) model: Option<String>,
+	#[serde(default)]
+	pub(crate) product_name: Option<String>,
 	pub(crate) endpoint: Option<SocketAddr>,
 	pub(crate) manually_disconnected: bool,
 	#[serde(default)]
@@ -40,6 +43,7 @@ pub(crate) struct DeviceRow {
 	pub(crate) key: DeviceKey,
 	pub(crate) alias: String,
 	pub(crate) model: Option<String>,
+	pub(crate) product_name: Option<String>,
 	pub(crate) serial: Option<String>,
 	pub(crate) endpoint: Option<SocketAddr>,
 	pub(crate) status: RowStatus,
@@ -153,7 +157,23 @@ impl DeviceRow {
 			return self.alias.clone();
 		}
 
-		self.model.clone().unwrap_or_else(|| self.key.identifier())
+		self.product_name
+			.clone()
+			.or_else(|| self.model.clone())
+			.unwrap_or_else(|| self.key.identifier())
+	}
+
+	pub(crate) fn model_label(&self) -> Option<&str> {
+		distinct_model(self.model.as_deref(), self.product_name.as_deref())
+	}
+
+	pub(crate) fn identity_subtitle(&self) -> Vec<&str> {
+		let title = self.title();
+		[self.product_name.as_deref(), self.model_label()]
+			.into_iter()
+			.flatten()
+			.filter(|label| !label.eq_ignore_ascii_case(&title))
+			.collect()
 	}
 
 	pub(crate) fn registration(&self) -> Registration {
@@ -161,6 +181,7 @@ impl DeviceRow {
 			key: self.key.clone(),
 			alias: self.alias.clone(),
 			model: self.model.clone(),
+			product_name: self.product_name.clone(),
 			endpoint: self.endpoint,
 			manually_disconnected: self.manually_disconnected,
 			reconnect_authorized: self.reconnect_authorized,
@@ -194,6 +215,7 @@ pub(crate) fn device_rows(
 			key,
 			alias: String::new(),
 			model: device.model.clone(),
+			product_name: device.product_name.clone(),
 			endpoint: device.endpoint(),
 			manually_disconnected: false,
 			reconnect_authorized: device.state == DeviceState::Online,
@@ -220,6 +242,7 @@ pub(crate) fn device_rows(
 			key,
 			alias: String::new(),
 			model: None,
+			product_name: None,
 			serial: None,
 			endpoint: Some(service.endpoint),
 			status: RowStatus::Discovered,
@@ -269,13 +292,22 @@ fn record_row(
 		_ => RowStatus::Offline,
 	};
 	let endpoint = record.key.endpoint(record.endpoint, services);
+	let model = current
+		.and_then(|device| device.model.as_deref())
+		.or(record.model.as_deref())
+		.map(normalize);
+	let product_name = model
+		.as_deref()
+		.and_then(known_product_name)
+		.map(str::to_owned)
+		.or_else(|| current.and_then(|device| device.product_name.clone()))
+		.or_else(|| record.product_name.clone());
 
 	DeviceRow {
 		key: record.key.clone(),
 		alias: record.alias.clone(),
-		model: current
-			.and_then(|device| device.model.clone())
-			.or_else(|| record.model.clone()),
+		model,
+		product_name,
 		serial: current.map(|device| device.serial.clone()),
 		endpoint,
 		status,
