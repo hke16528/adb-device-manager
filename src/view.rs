@@ -589,7 +589,7 @@ impl DeviceManager {
 				})))
 			.when(row.status == RowStatus::Online || phase.is_some(), |view| {
 				view.child(div().flex().flex_col().gap_1().p_2().rounded_md().bg(cx.theme().muted).text_xs()
-					.child(div().font_weight(FontWeight::SEMIBOLD).child("한글 전환  Shift+Space"))
+					.child(div().font_weight(FontWeight::SEMIBOLD).child("한글 전환  한/영 또는 Shift+Space"))
 					.child("전환 키는 기기 설정에 따라 달라집니다. 미러링 창에서 왼쪽 Alt+K로 물리 키보드 설정을 열고 삼성 키보드의 한국어 및 언어 전환 방법을 확인하세요.")
 					.child("붙여넣기  Ctrl+V 또는 왼쪽 Alt+V"))
 			})

@@ -28,6 +28,7 @@ use windows::core::{BOOL, PCWSTR};
 
 use crate::inventory::DeviceKey;
 
+use super::hotkey::Registration as HotkeyRegistration;
 use super::{Launch, Placement, Update};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -39,7 +40,7 @@ pub(super) struct Process {
 	key: DeviceKey,
 	child: Child,
 	_job: OwnedHandle,
-	diagnostics: File,
+	diagnostics: Option<File>,
 	title: Vec<u16>,
 	startup_deadline: Instant,
 	close_deadline: Option<Instant>,
@@ -48,6 +49,8 @@ pub(super) struct Process {
 	restore_attempts: u8,
 	last_sample: Option<(Placement, Instant)>,
 	last_saved: Option<Placement>,
+	hotkey: Option<HotkeyRegistration>,
+	hotkey_failed: bool,
 }
 
 struct WindowSearch<'a> {
@@ -63,17 +66,32 @@ impl Process {
 		let stderr = diagnostics
 			.try_clone()
 			.map_err(|error| format!("미러링 진단 파일을 열 수 없습니다. {error}"))?;
-		let job = create_job().map_err(|error| {
-			format!("미러링 프로세스의 종료 관리를 시작할 수 없습니다. {error}")
-		})?;
+		let mut command = Self::command(&launch);
+		command.stdout(Stdio::null()).stderr(stderr);
 
-		let mut child = Command::new(&launch.executable)
+		Self::spawn(launch, command, Some(diagnostics))
+	}
+
+	fn command(launch: &Launch) -> Command {
+		let mut command = Command::new(&launch.executable);
+		command
 			.args(launch.args())
 			.env("ADB", &launch.adb_path)
 			.stdin(Stdio::null())
-			.stdout(Stdio::null())
-			.stderr(stderr)
-			.creation_flags(CREATE_NO_WINDOW)
+			.creation_flags(CREATE_NO_WINDOW);
+
+		command
+	}
+
+	fn spawn(
+		launch: Launch,
+		mut command: Command,
+		diagnostics: Option<File>,
+	) -> Result<Self, String> {
+		let job = create_job().map_err(|error| {
+			format!("미러링 프로세스의 종료 관리를 시작할 수 없습니다. {error}")
+		})?;
+		let mut child = command
 			.spawn()
 			.map_err(|error| format!("scrcpy를 실행할 수 없습니다. {error}"))?;
 
@@ -105,6 +123,8 @@ impl Process {
 			restore_attempts: 0,
 			last_sample: None,
 			last_saved: launch.placement,
+			hotkey: None,
+			hotkey_failed: false,
 		})
 	}
 
@@ -116,6 +136,8 @@ impl Process {
 		if self.close_deadline.is_some() {
 			return;
 		}
+
+		self.hotkey = None;
 
 		if let Some(window) = find_window(self.child.id(), &self.title) {
 			if let Some(placement) = read_placement(window) {
@@ -167,15 +189,41 @@ impl Process {
 				}
 			}
 
+			self.update_hotkey(window, updates);
 			self.track_window(window, now, updates);
 		} else if !self.announced && now >= self.startup_deadline {
 			return self.finished(
 				updates,
 				Some("scrcpy 미러링 창을 여는 시간이 초과되었습니다.".into()),
 			);
+		} else {
+			self.hotkey = None;
 		}
 
 		true
+	}
+
+	fn update_hotkey(&mut self, window: HWND, updates: &Sender<Update>) {
+		let pid = self.child.id();
+
+		if self.hotkey_failed
+			|| self
+				.hotkey
+				.as_ref()
+				.is_some_and(|hotkey| hotkey.matches(window, pid))
+		{
+			return;
+		}
+
+		self.hotkey = None;
+
+		match HotkeyRegistration::new(window, pid, updates) {
+			Ok(hotkey) => self.hotkey = Some(hotkey),
+			Err(error) => {
+				self.hotkey_failed = true;
+				drop(updates.send(Update::HotkeyUnavailable(error)));
+			}
+		}
 	}
 
 	fn track_window(&mut self, window: HWND, now: Instant, updates: &Sender<Update>) {
@@ -224,11 +272,11 @@ impl Process {
 	fn exit_error(&mut self) -> String {
 		let mut output = Vec::new();
 
-		if self
-			.diagnostics
-			.rewind()
-			.and_then(|()| (&mut self.diagnostics).take(4096).read_to_end(&mut output))
-			.is_ok()
+		if let Some(diagnostics) = self.diagnostics.as_mut()
+			&& diagnostics
+				.rewind()
+				.and_then(|()| diagnostics.take(4096).read_to_end(&mut output))
+				.is_ok()
 		{
 			let output = String::from_utf8_lossy(&output);
 
@@ -243,6 +291,8 @@ impl Process {
 
 impl Drop for Process {
 	fn drop(&mut self) {
+		self.hotkey = None;
+
 		if !matches!(self.child.try_wait(), Ok(Some(_))) {
 			drop(self.child.kill());
 			drop(self.child.wait());
@@ -420,9 +470,13 @@ fn restore_placement(window: HWND, actual: Placement, requested: Placement) -> b
 #[cfg(test)]
 mod tests {
 	use std::env;
+	use std::io::{BufRead, BufReader, pipe};
+	use std::process::Stdio;
 	use std::sync::mpsc;
 	use std::thread;
 	use std::time::{Duration, Instant};
+
+	use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 
 	use crate::adb::{Adb, DeviceState};
 	use crate::inventory::DeviceKey;
@@ -510,5 +564,128 @@ mod tests {
 				.is_some()
 		);
 		assert!(find_window(pid, &process.title).is_none());
+	}
+
+	#[test]
+	#[ignore = "전경의 전용 scrcpy 창과 지정 기기가 필요한 한/영 입력 전달 검증"]
+	fn forwards_hangul_to_scrcpy_as_shift_space() {
+		let serial = env::var("ADB_DEVICE_MANAGER_TEST_MIRROR_SERIAL")
+			.expect("검증할 기기 serial 환경 변수가 필요합니다.");
+		let adb = env::var("ADB_DEVICE_MANAGER_TEST_ADB_PATH").unwrap_or_default();
+		let scrcpy = env::var("ADB_DEVICE_MANAGER_TEST_SCRCPY_PATH").unwrap_or_default();
+		let adb_path = resolve_executable(&adb, "adb").expect("ADB 실행 파일이 필요합니다.");
+		let executable =
+			resolve_executable(&scrcpy, "scrcpy").expect("scrcpy 실행 파일이 필요합니다.");
+		let devices = Adb::new(adb_path.to_str().expect("ADB 경로를 읽을 수 없습니다."))
+			.devices()
+			.expect("ADB 기기 목록 조회에 실패했습니다.");
+		assert!(
+			devices
+				.iter()
+				.any(|device| device.serial == serial && device.state == DeviceState::Online)
+		);
+
+		let launch = Launch {
+			key: DeviceKey::Usb(serial.clone()),
+			serial,
+			title: "한영 키 검증 - 이 창을 클릭하세요".into(),
+			adb_path,
+			executable,
+			always_on_top: true,
+			placement: None,
+		};
+		let (reader, writer) = pipe().expect("테스트 진단 파이프를 만들 수 없습니다.");
+		let stderr = writer
+			.try_clone()
+			.expect("테스트 진단 파이프를 복제할 수 없습니다.");
+		let (reports, received) = mpsc::channel();
+		let capture = thread::spawn(move || {
+			for line in BufReader::new(reader).lines().map_while(Result::ok) {
+				if is_shift_space_report(&line) && reports.send(()).is_err() {
+					break;
+				}
+			}
+		});
+		let mut command = Process::command(&launch);
+		command
+			.arg("--verbosity=verbose")
+			.stdout(Stdio::from(writer))
+			.stderr(Stdio::from(stderr));
+		let mut process =
+			Process::spawn(launch, command, None).expect("테스트 scrcpy 실행에 실패했습니다.");
+		let (updates, _events) = mpsc::channel();
+		let deadline = Instant::now() + Duration::from_secs(12);
+
+		while Instant::now() < deadline && process.hotkey.is_none() {
+			assert!(
+				process.poll(&updates),
+				"테스트 미러링 창을 열지 못했습니다."
+			);
+			thread::sleep(Duration::from_millis(120));
+		}
+
+		let hotkey = process
+			.hotkey
+			.as_ref()
+			.expect("테스트 창의 한/영 처리기가 열리지 않았습니다.");
+		let window =
+			find_window(process.child.id(), &process.title).expect("한영 키 검증 창이 필요합니다.");
+		// 테스트가 시작한 전용 창에만 표준 Windows 포커스 요청을 한 번 보낸다.
+		let _ = unsafe { SetForegroundWindow(window) };
+		eprintln!("한영 키 검증 창을 클릭해 주세요. 최대 60초 대기합니다.");
+		wait_for_test_key(hotkey);
+		thread::sleep(Duration::from_millis(250));
+		wait_for_test_key(hotkey);
+		let first = received.recv_timeout(Duration::from_secs(2)).is_ok();
+		let second = received.recv_timeout(Duration::from_secs(2)).is_ok();
+
+		process.close();
+		let deadline = Instant::now() + Duration::from_millis(800);
+
+		while Instant::now() < deadline && process.poll(&updates) {
+			thread::sleep(Duration::from_millis(20));
+		}
+
+		drop(process);
+		capture
+			.join()
+			.expect("테스트 진단 파이프를 정리하지 못했습니다.");
+
+		assert!(
+			first && second,
+			"scrcpy에서 Shift+Space UHID 보고서 두 건을 확인하지 못했습니다."
+		);
+	}
+
+	fn wait_for_test_key(hotkey: &super::HotkeyRegistration) {
+		let deadline = Instant::now() + Duration::from_secs(60);
+
+		while Instant::now() < deadline {
+			if hotkey
+				.trigger_for_test()
+				.expect("한영 테스트 키를 보내지 못했습니다.")
+			{
+				return;
+			}
+
+			thread::sleep(Duration::from_millis(50));
+		}
+
+		panic!("테스트 미러링 창을 전경에서 확인하지 못했습니다.");
+	}
+
+	fn is_shift_space_report(line: &str) -> bool {
+		let Some((_, report)) = line
+			.split_once("UHID input [")
+			.and_then(|(_, data)| data.split_once(']'))
+		else {
+			return false;
+		};
+
+		report
+			.bytes()
+			.filter(|byte| byte.is_ascii_hexdigit())
+			.map(|byte| byte.to_ascii_lowercase())
+			.eq(b"02002c0000000000".iter().copied())
 	}
 }

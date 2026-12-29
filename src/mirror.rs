@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod hotkey;
+#[cfg(windows)]
 mod native;
 
 use std::env;
@@ -50,6 +52,8 @@ pub(crate) enum Update {
 	Started(DeviceKey),
 	Placement(DeviceKey, Placement),
 	Closed(DeviceKey, Option<String>),
+	#[cfg(windows)]
+	HotkeyUnavailable(String),
 }
 
 pub(crate) struct Controller {

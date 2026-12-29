@@ -578,6 +578,8 @@ impl Worker {
 					self.mirrors.retain(|session| session.key != key);
 					self.mirror_issue = error;
 				}
+				#[cfg(windows)]
+				MirrorUpdate::HotkeyUnavailable(error) => self.mirror_issue = Some(error),
 			}
 		}
 
