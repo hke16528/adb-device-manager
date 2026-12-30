@@ -37,7 +37,7 @@ pub(crate) struct ReversePanel {
 }
 
 pub(crate) struct DeviceReverse<'a> {
-	adb: Adb<'a>,
+	adb: Adb,
 	serial: &'a str,
 }
 
@@ -112,7 +112,7 @@ impl Mapping {
 }
 
 impl<'a> DeviceReverse<'a> {
-	pub(crate) fn new(adb: Adb<'a>, serial: &'a str) -> Self {
+	pub(crate) fn new(adb: Adb, serial: &'a str) -> Self {
 		Self { adb, serial }
 	}
 
@@ -337,7 +337,7 @@ mod tests {
 	fn applies_edits_restores_and_removes_reverse_on_selected_device() {
 		let serial = env::var("ADB_DEVICE_MANAGER_TEST_REVERSE_SERIAL")
 			.expect("검증할 기기 serial 환경 변수가 필요합니다.");
-		let adb = env::var("ADB_DEVICE_MANAGER_TEST_ADB_PATH").unwrap_or_else(|_| "adb".into());
+		let adb = env::var("ADB_DEVICE_MANAGER_TEST_ADB_PATH").unwrap_or_default();
 		let port = env::var("ADB_DEVICE_MANAGER_TEST_REVERSE_PORT")
 			.expect("사용 가능한 테스트용 기기 포트를 지정해 주세요.");
 		let device = Adb::new(&adb);

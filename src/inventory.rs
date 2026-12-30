@@ -2,7 +2,9 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::adb::{Device, DeviceState, Service, ServiceKind, Transport};
+use crate::adb::{
+	Device, DeviceState, Service, ServiceKind, Transport, connect_instance, parse_endpoint,
+};
 use crate::device_model::{distinct_model, known_product_name, normalize};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -152,6 +154,24 @@ impl DeviceKey {
 }
 
 impl DeviceRow {
+	pub(crate) fn tls_guid<'a>(&'a self, services: &'a [Service]) -> Option<&'a str> {
+		match &self.key {
+			DeviceKey::Wifi(guid) => Some(guid),
+			DeviceKey::Address(endpoint) => advertised_tls_guid(*endpoint, services),
+			_ => None,
+		}
+	}
+
+	pub(crate) fn online_tls_guid<'a>(&'a self, services: &'a [Service]) -> Option<&'a str> {
+		if self.status != RowStatus::Online {
+			return None;
+		}
+
+		let serial = self.serial.as_deref()?;
+
+		connect_instance(serial).or_else(|| advertised_tls_guid(parse_endpoint(serial)?, services))
+	}
+
 	pub(crate) fn title(&self) -> String {
 		if !self.alias.is_empty() {
 			return self.alias.clone();
@@ -261,6 +281,16 @@ pub(crate) fn device_rows(
 	});
 
 	rows
+}
+
+fn advertised_tls_guid(endpoint: SocketAddr, services: &[Service]) -> Option<&str> {
+	let mut matches = services
+		.iter()
+		.filter(|service| service.kind == ServiceKind::Connect && service.endpoint == endpoint)
+		.map(|service| service.instance.as_str());
+	let guid = matches.next()?;
+
+	matches.all(|instance| instance == guid).then_some(guid)
 }
 
 fn record_row(

@@ -1,6 +1,8 @@
 mod details;
 mod forms;
+mod identity;
 mod layout;
+mod pairing;
 mod reverse;
 mod theme;
 
@@ -9,15 +11,17 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use gpui::{
-	App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, KeyBinding, Pixels,
-	ScrollHandle, Window,
+	App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding,
+	Pixels, ScrollHandle, Window,
 };
-use gpui_component::input::InputState;
+use gpui_component::input::{InputEvent, InputState};
 
 use crate::inventory::{DeviceKey, DeviceRow, RowStatus};
 use crate::mirror;
 use crate::reverse::Rule;
 use crate::worker::{self, Event, Request, Snapshot, WorkerChannels};
+
+use self::pairing::{PairAddressInput, PairTarget};
 
 gpui::actions!(device_manager, [BackToDevice]);
 
@@ -65,6 +69,7 @@ pub(crate) struct DeviceManager {
 	connect_address: Entity<InputState>,
 	pair_address: Entity<InputState>,
 	pair_code: Entity<InputState>,
+	pair_target: Option<PairTarget>,
 	alias: Entity<InputState>,
 	adb_path: Entity<InputState>,
 	auto_reconnect: bool,
@@ -75,8 +80,12 @@ pub(crate) struct DeviceManager {
 	reverse_editing: Option<Rule>,
 	reverse_pending: Option<(DeviceKey, Rule)>,
 	reverse_target: Option<DeviceKey>,
+	observed_reverse: Option<DeviceKey>,
 	alias_target: Option<DeviceKey>,
 	alias_drafts: HashMap<DeviceKey, String>,
+	alias_editing: bool,
+	alias_save_pending: Option<DeviceKey>,
+	forget_target: Option<DeviceKey>,
 	root_focus: FocusHandle,
 	list_scrolls: [ScrollHandle; 3],
 	filter_changed: bool,
@@ -144,10 +153,23 @@ impl DeviceManager {
 				.masked(true)
 				.placeholder("6자리 코드")
 		});
+		cx.subscribe(&pair_address, |view, _, event: &InputEvent, _| {
+			if matches!(event, InputEvent::Change)
+				&& let Some(target) = &mut view.pair_target
+			{
+				target.set_address_input(PairAddressInput::Manual);
+			}
+		})
+		.detach();
 		let alias = cx.new(|cx| InputState::new(window, cx).placeholder("별칭 (선택 사항)"));
-		let adb_path = cx.new(|cx| InputState::new(window, cx).placeholder("PATH에서 자동 검색"));
-		let scrcpy_path =
-			cx.new(|cx| InputState::new(window, cx).placeholder("PATH에서 자동 검색"));
+		cx.subscribe_in(&alias, window, |view, _, event: &InputEvent, _, cx| {
+			if matches!(event, InputEvent::PressEnter { .. }) {
+				view.save_alias(cx);
+			}
+		})
+		.detach();
+		let adb_path = cx.new(|cx| InputState::new(window, cx).placeholder("자동 검색"));
+		let scrcpy_path = cx.new(|cx| InputState::new(window, cx).placeholder("자동 검색"));
 		let reverse_device_port = cx.new(|cx| InputState::new(window, cx).placeholder("8080"));
 		let reverse_pc_port = cx.new(|cx| InputState::new(window, cx).placeholder("8080"));
 
@@ -202,6 +224,7 @@ impl DeviceManager {
 			connect_address,
 			pair_address,
 			pair_code,
+			pair_target: None,
 			alias,
 			adb_path,
 			auto_reconnect: true,
@@ -212,8 +235,12 @@ impl DeviceManager {
 			reverse_editing: None,
 			reverse_pending: None,
 			reverse_target: None,
+			observed_reverse: None,
 			alias_target: None,
 			alias_drafts: HashMap::new(),
+			alias_editing: false,
+			alias_save_pending: None,
+			forget_target: None,
 			root_focus: cx.focus_handle(),
 			list_scrolls: [(); 3].map(|()| ScrollHandle::new()),
 			filter_changed: false,
@@ -232,6 +259,16 @@ impl DeviceManager {
 			}
 			Event::Operation(result) => {
 				self.busy = false;
+
+				if let Some(device) = self.alias_save_pending.take()
+					&& result.is_ok()
+				{
+					self.alias_drafts.remove(&device);
+
+					if self.alias_target.as_ref() == Some(&device) {
+						self.alias_editing = false;
+					}
+				}
 
 				if let Some((device, rule)) = self.reverse_pending.take()
 					&& result.is_ok()
@@ -284,35 +321,19 @@ impl DeviceManager {
 		if self.panel == Panel::Reverse && self.selection.current != self.reverse_target {
 			self.open_panel(Panel::Details, window, cx);
 		}
+		self.sync_reverse_observer();
+
+		if !self.alias_editing && self.alias.read(cx).focus_handle(cx).is_focused(window) {
+			self.root_focus.focus(window, cx);
+		}
 
 		if self.alias_target == self.selection.current {
 			return;
 		}
 
-		if let Some(previous) = self.alias_target.take() {
-			let alias = self.alias.read(cx).value().to_string();
-
-			if self
-				.snapshot
-				.rows
-				.iter()
-				.any(|row| row.key == previous && row.alias != alias)
-			{
-				self.alias_drafts.insert(previous, alias);
-			} else {
-				self.alias_drafts.remove(&previous);
-			}
-		}
-
-		if let Some(row) = self.selected_row() {
-			let alias = self
-				.alias_drafts
-				.get(&row.key)
-				.cloned()
-				.unwrap_or_else(|| row.alias.clone());
-			self.alias
-				.update(cx, |state, cx| state.set_value(alias, window, cx));
-		}
+		self.remember_alias_draft(cx);
+		self.alias_editing = false;
+		self.forget_target = None;
 
 		self.alias_target = self.selection.current.clone();
 		self.detail_scroll.set_offset(Default::default());
@@ -386,15 +407,18 @@ impl DeviceManager {
 		}
 
 		if self.panel == Panel::Pair && panel != Panel::Pair {
-			self.pair_code
-				.update(cx, |state, cx| state.set_value("", window, cx));
+			let targeted = self.pair_target.take().is_some();
+			self.clear_pair_input(targeted, window, cx);
 		}
 
-		if self.panel == Panel::Reverse && panel != Panel::Reverse {
-			self.observe_reverse(None, cx);
+		if panel != Panel::Details {
+			self.remember_alias_draft(cx);
+			self.alias_editing = false;
+			self.forget_target = None;
 		}
 
 		self.panel = panel;
+		self.sync_reverse_observer();
 		self.detail_scroll.set_offset(Default::default());
 
 		match panel {

@@ -40,16 +40,6 @@ impl Default for Settings {
 	}
 }
 
-impl Settings {
-	pub(crate) fn adb_executable(&self) -> &str {
-		if self.adb_path.is_empty() {
-			"adb"
-		} else {
-			&self.adb_path
-		}
-	}
-}
-
 impl SettingsStore {
 	pub(crate) fn open() -> Result<(Self, Settings), String> {
 		let directory = settings_directory().ok_or("설정 저장 폴더를 찾을 수 없습니다.")?;

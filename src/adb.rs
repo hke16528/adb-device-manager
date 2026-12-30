@@ -1,14 +1,22 @@
+use std::collections::HashSet;
+use std::env;
 use std::ffi::OsStr;
 use std::io::{self, Read, Seek, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::device_model::{known_product_name, normalize, parse_product_name};
+use crate::tool_path::resolve_executable;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const INPUT_METHOD_TIMEOUT: Duration = Duration::from_secs(2);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(20);
+const PAIRED_GUIDS_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
+const ADB_NOT_FOUND: &str = "ADB 실행 파일을 찾을 수 없습니다. 함께 설치된 ADB, 시스템 PATH 또는 설정의 전체 경로를 확인해 주세요.";
 const CONNECT_SERVICE: &str = "_adb-tls-connect._tcp";
 const PAIR_SERVICE: &str = "_adb-tls-pairing._tcp";
 
@@ -50,8 +58,8 @@ pub(crate) struct Service {
 	pub(crate) endpoint: SocketAddr,
 }
 
-pub(crate) struct Adb<'a> {
-	executable: &'a OsStr,
+pub(crate) struct Adb {
+	executable: Option<PathBuf>,
 }
 
 impl Device {
@@ -64,11 +72,15 @@ impl Device {
 	}
 }
 
-impl<'a> Adb<'a> {
-	pub(crate) fn new(executable: &'a str) -> Self {
+impl Adb {
+	pub(crate) fn new(configured: &str) -> Self {
 		Self {
-			executable: OsStr::new(executable),
+			executable: resolve_executable(configured, "adb"),
 		}
+	}
+
+	pub(crate) fn executable(&self) -> Result<&Path, &'static str> {
+		self.executable.as_deref().ok_or(ADB_NOT_FOUND)
 	}
 
 	pub(crate) fn devices(&self) -> Result<Vec<Device>, String> {
@@ -82,6 +94,29 @@ impl<'a> Adb<'a> {
 		}
 
 		Ok(parse_devices(&output))
+	}
+
+	pub(crate) fn paired_guids(&self) -> Option<HashSet<String>> {
+		let socket = env::var_os("ADB_SERVER_SOCKET");
+		let address = env::var_os("ANDROID_ADB_SERVER_ADDRESS");
+
+		if !is_local_adb_server(socket.as_deref(), address.as_deref()) {
+			return None;
+		}
+
+		let output = self
+			.run(
+				&["mdns", "list-known-hosts", "--proto-text"],
+				None,
+				PAIRED_GUIDS_TIMEOUT,
+			)
+			.ok()?;
+
+		if output.len() as u64 >= MAX_OUTPUT_BYTES {
+			return None;
+		}
+
+		parse_paired_guids(&output)
 	}
 
 	pub(crate) fn services(&self) -> Result<Vec<Service>, String> {
@@ -152,6 +187,21 @@ impl<'a> Adb<'a> {
 		Ok(parse_product_name(&output))
 	}
 
+	pub(crate) fn default_input_method(&self, serial: &str) -> Option<String> {
+		let args = [
+			"-s",
+			serial,
+			"shell",
+			"settings",
+			"get",
+			"secure",
+			"default_input_method",
+		];
+		let output = self.run(&args, None, INPUT_METHOD_TIMEOUT).ok()?;
+
+		parse_input_method_component(&output).map(str::to_owned)
+	}
+
 	pub(crate) fn device_command(&self, serial: &str, args: &[&str]) -> Result<String, String> {
 		let mut command = Vec::with_capacity(args.len() + 2);
 		command.extend_from_slice(&["-s", serial]);
@@ -161,7 +211,13 @@ impl<'a> Adb<'a> {
 	}
 
 	fn run(&self, args: &[&str], input: Option<&str>, timeout: Duration) -> Result<String, String> {
-		self.run_process(args, input, timeout).map_err(|error| {
+		let executable = self.executable()?;
+
+		Self::run_process(executable, args, input, timeout).map_err(|error| {
+			if error.kind() == io::ErrorKind::NotFound {
+				return ADB_NOT_FOUND.into();
+			}
+
 			if input.is_some() {
 				return if error.kind() == io::ErrorKind::TimedOut {
 					"페어링 시간이 초과되었습니다. 기기에서 새 코드를 확인해 주세요.".into()
@@ -170,16 +226,12 @@ impl<'a> Adb<'a> {
 				};
 			}
 
-			if error.kind() == io::ErrorKind::NotFound {
-				return "ADB를 찾을 수 없습니다. 설정에서 adb.exe 경로를 지정해 주세요.".into();
-			}
-
 			format!("ADB 명령을 완료하지 못했습니다. {error}")
 		})
 	}
 
 	fn run_process(
-		&self,
+		executable: &Path,
 		args: &[&str],
 		input: Option<&str>,
 		timeout: Duration,
@@ -187,7 +239,7 @@ impl<'a> Adb<'a> {
 		let mut stdout = tempfile::tempfile()?;
 		let mut stderr = tempfile::tempfile()?;
 
-		let mut command = Command::new(self.executable);
+		let mut command = Command::new(executable);
 		command.args(args);
 		command
 			.stdout(stdout.try_clone()?)
@@ -216,7 +268,9 @@ impl<'a> Adb<'a> {
 
 		let mut standard_output = Vec::new();
 		let mut error_output = Vec::new();
-		stdout.take(1024 * 1024).read_to_end(&mut standard_output)?;
+		stdout
+			.take(MAX_OUTPUT_BYTES)
+			.read_to_end(&mut standard_output)?;
 		stderr.take(64 * 1024).read_to_end(&mut error_output)?;
 
 		if !status.success() {
@@ -227,6 +281,65 @@ impl<'a> Adb<'a> {
 
 		Ok(String::from_utf8_lossy(&standard_output).into_owned())
 	}
+}
+
+fn is_local_adb_server(socket: Option<&OsStr>, address: Option<&OsStr>) -> bool {
+	if let Some(socket) = socket {
+		let Some(tcp) = socket
+			.to_str()
+			.and_then(|socket| socket.strip_prefix("tcp:"))
+		else {
+			return false;
+		};
+
+		return tcp.parse::<u16>().is_ok()
+			|| tcp
+				.rsplit_once(':')
+				.is_some_and(|(host, port)| port.parse::<u16>().is_ok() && is_loopback_host(host));
+	}
+
+	address.is_none_or(|host| host.to_str().is_some_and(is_loopback_host))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+	let host = host
+		.strip_prefix('[')
+		.and_then(|host| host.strip_suffix(']'))
+		.unwrap_or(host);
+
+	host.eq_ignore_ascii_case("localhost")
+		|| host
+			.parse::<IpAddr>()
+			.is_ok_and(|address| address.is_loopback())
+}
+
+fn parse_paired_guids(output: &str) -> Option<HashSet<String>> {
+	let mut guids = HashSet::new();
+	let mut lines = output
+		.lines()
+		.map(str::trim)
+		.filter(|line| !line.is_empty());
+
+	while let Some(block) = lines.next() {
+		if block != "host_infos {" {
+			return None;
+		}
+
+		let value = lines.next()?.strip_prefix("guid:")?.trim();
+		let guid: String = serde_json::from_str(value).ok()?;
+
+		if guid.is_empty() || guid.contains(char::is_control) || guid.contains('\u{fffd}') {
+			return None;
+		}
+
+		if lines.next()? != "}" {
+			return None;
+		}
+
+		guids.insert(guid);
+	}
+
+	Some(guids)
 }
 
 pub(crate) fn parse_endpoint(input: &str) -> Option<SocketAddr> {
@@ -275,11 +388,19 @@ fn hide_console(command: &mut Command) {
 #[cfg(not(windows))]
 fn hide_console(_command: &mut Command) {}
 
-fn connect_instance(serial: &str) -> Option<&str> {
+pub(crate) fn connect_instance(serial: &str) -> Option<&str> {
 	let serial = serial.trim_end_matches('.');
 	let serial = serial.strip_suffix(".local").unwrap_or(serial);
 
 	serial.strip_suffix(CONNECT_SERVICE)?.strip_suffix('.')
+}
+
+fn parse_input_method_component(output: &str) -> Option<&str> {
+	let component = output.trim();
+	let (package, service) = component.split_once('/')?;
+
+	(!package.is_empty() && !service.is_empty() && !component.contains(char::is_whitespace))
+		.then_some(component)
 }
 
 fn parse_pairing_instance(output: &str) -> Option<&str> {
@@ -369,9 +490,71 @@ fn parse_services(output: &str) -> Vec<Service> {
 
 #[cfg(test)]
 mod tests {
+	use std::collections::HashSet;
+	use std::ffi::OsStr;
+
 	use super::{
-		DeviceState, ServiceKind, Transport, parse_devices, parse_pairing_instance, parse_services,
+		DeviceState, ServiceKind, Transport, is_local_adb_server, parse_devices,
+		parse_input_method_component, parse_paired_guids, parse_pairing_instance, parse_services,
 	};
+
+	#[test]
+	fn accepts_one_valid_input_method_component() {
+		let gboard = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME";
+		let samsung = "com.samsung.android.honeyboard/.service.HoneyBoardService";
+
+		assert_eq!(
+			parse_input_method_component(&format!("{gboard}\r\n")),
+			Some(gboard)
+		);
+		assert_eq!(parse_input_method_component(samsung), Some(samsung));
+
+		for output in [
+			"",
+			"null\r\n",
+			"com.example/",
+			"/.Service",
+			"com.example/.Service\nERROR",
+		] {
+			assert_eq!(parse_input_method_component(output), None);
+		}
+	}
+
+	#[test]
+	fn parses_adb_protobuf_text_with_exact_guids_and_accepts_empty_results() {
+		let output = "host_infos {\r\n  guid: \"adb-Aa\"\r\n}\r\nhost_infos {\r\n  guid: \"adb-Bb\"\r\n}\r\n";
+
+		assert_eq!(
+			parse_paired_guids(output),
+			Some(HashSet::from(["adb-Aa".to_owned(), "adb-Bb".to_owned()])),
+		);
+		assert_eq!(parse_paired_guids(""), Some(HashSet::new()));
+		assert_eq!(parse_paired_guids("Known mDNS hosts:\nadb-Aa\n"), None);
+		assert_eq!(
+			parse_paired_guids("host_infos {\n  guid: \"adb-Aa\"\n"),
+			None
+		);
+		assert_eq!(parse_paired_guids("host_infos {\n  guid: \"\"\n}\n"), None);
+	}
+
+	#[test]
+	fn uses_local_records_only_for_local_adb_servers() {
+		assert!(is_local_adb_server(None, None));
+		assert!(is_local_adb_server(None, Some(OsStr::new("127.0.0.1"))));
+		assert!(is_local_adb_server(
+			Some(OsStr::new("tcp:[::1]:5037")),
+			None
+		));
+		assert!(is_local_adb_server(
+			Some(OsStr::new("tcp:5037")),
+			Some(OsStr::new("192.0.2.12")),
+		));
+		assert!(!is_local_adb_server(None, Some(OsStr::new("192.0.2.12"))));
+		assert!(!is_local_adb_server(
+			Some(OsStr::new("tcp:192.0.2.12:5037")),
+			Some(OsStr::new("localhost")),
+		));
+	}
 
 	#[test]
 	fn recognizes_devices_and_both_wireless_service_kinds() {

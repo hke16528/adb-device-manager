@@ -3,9 +3,8 @@ mod hotkey;
 #[cfg(windows)]
 mod native;
 
-use std::env;
-use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,6 +45,14 @@ pub(crate) struct Launch {
 	pub(crate) executable: PathBuf,
 	pub(crate) always_on_top: bool,
 	pub(crate) placement: Option<Placement>,
+	pub(crate) language_shortcut: LanguageShortcut,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum LanguageShortcut {
+	#[default]
+	ShiftSpace,
+	CtrlSpace,
 }
 
 pub(crate) enum Update {
@@ -114,6 +121,38 @@ impl Launch {
 	}
 }
 
+impl LanguageShortcut {
+	pub(crate) fn from_input_method(component: &str) -> Self {
+		let Some(service) = component
+			.trim()
+			.strip_prefix("com.google.android.inputmethod.latin/")
+		else {
+			return Self::ShiftSpace;
+		};
+		let class = service.strip_prefix('.').unwrap_or(service);
+
+		if class.split('.').all(|part| {
+			let mut bytes = part.bytes();
+
+			bytes
+				.next()
+				.is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$'))
+				&& bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+		}) {
+			return Self::CtrlSpace;
+		}
+
+		Self::ShiftSpace
+	}
+
+	pub(crate) fn label(self) -> &'static str {
+		match self {
+			Self::ShiftSpace => "Shift+Space",
+			Self::CtrlSpace => "Ctrl+Space",
+		}
+	}
+}
+
 impl Controller {
 	pub(crate) fn start() -> std::io::Result<Self> {
 		let (command_tx, command_rx) = mpsc::channel();
@@ -137,34 +176,6 @@ impl Controller {
 			.send(command)
 			.map_err(|_| "미러링 작업을 시작할 수 없습니다.".into())
 	}
-}
-
-pub(crate) fn resolve_executable(configured: &str, fallback: &str) -> Option<PathBuf> {
-	if !configured.is_empty() {
-		let path = Path::new(configured);
-
-		return (path.is_absolute() && path.is_file() && is_executable(path))
-			.then(|| path.to_path_buf());
-	}
-
-	let executable = if cfg!(windows) {
-		format!("{fallback}.exe")
-	} else {
-		fallback.into()
-	};
-	let paths = env::var_os("PATH")?;
-
-	env::split_paths(&paths)
-		.filter(|path| path.is_absolute())
-		.map(|path| path.join(&executable))
-		.find(|path| path.is_file())
-}
-
-fn is_executable(path: &Path) -> bool {
-	!cfg!(windows)
-		|| path
-			.extension()
-			.is_some_and(|suffix| suffix.eq_ignore_ascii_case(OsStr::new("exe")))
 }
 
 fn run(commands: Receiver<Command>, updates: Sender<Update>) {
@@ -253,7 +264,42 @@ mod native {
 
 #[cfg(test)]
 mod tests {
-	use super::{DeviceKey, Launch, MirrorSettings, PathBuf, Placement};
+	use super::{DeviceKey, LanguageShortcut, Launch, MirrorSettings, PathBuf, Placement};
+
+	#[test]
+	fn selects_ctrl_space_only_for_the_gboard_input_method() {
+		for component in [
+			"com.google.android.inputmethod.latin/.LatinIME",
+			"com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME\r\n",
+		] {
+			assert_eq!(
+				LanguageShortcut::from_input_method(component),
+				LanguageShortcut::CtrlSpace
+			);
+		}
+
+		for component in [
+			"com.samsung.android.honeyboard/.service.HoneyBoardService",
+			"com.example.other/.LatinIME",
+			"com.google.android.inputmethod.latin.debug/.LatinIME",
+			"com.google.android.inputmethod.latin",
+			"com.google.android.inputmethod.latin/",
+			"com.google.android.inputmethod.latin/.bad/service",
+			"com.google.android.inputmethod.latin/.Broken..Service",
+			"com.google.android.inputmethod.latin/.9Service",
+			"com.google.android.inputmethod.latin/.Bad Service",
+			"null",
+			"",
+		] {
+			assert_eq!(
+				LanguageShortcut::from_input_method(component),
+				LanguageShortcut::ShiftSpace
+			);
+		}
+
+		assert_eq!(LanguageShortcut::default().label(), "Shift+Space");
+		assert_eq!(LanguageShortcut::CtrlSpace.label(), "Ctrl+Space");
+	}
 
 	#[test]
 	fn starts_scrcpy_for_one_serial_with_uhid_and_default_clipboard() {
@@ -270,6 +316,7 @@ mod tests {
 				width: 500,
 				height: 900,
 			}),
+			language_shortcut: LanguageShortcut::default(),
 		};
 		let args = launch.args();
 

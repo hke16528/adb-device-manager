@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{Read, Seek};
-use std::mem::size_of;
+use std::mem::{ManuallyDrop, size_of};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -11,14 +11,22 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
 	ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
 };
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::System::Com::StructuredStorage::{
+	PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::JobObjects::{
 	AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 	JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
 	JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
+use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::HiDpi::{
 	DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+use windows::Win32::UI::Shell::SHStrDupW;
 use windows::Win32::UI::WindowsAndMessaging::{
 	EnumWindows, GetClientRect, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
 	IsWindowVisible, IsZoomed, PostMessageW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
@@ -26,10 +34,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR};
 
+use crate::APP_USER_MODEL_ID;
 use crate::inventory::DeviceKey;
 
 use super::hotkey::Registration as HotkeyRegistration;
-use super::{Launch, Placement, Update};
+use super::{LanguageShortcut, Launch, Placement, Update};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const START_TIMEOUT: Duration = Duration::from_secs(16);
@@ -45,10 +54,12 @@ pub(super) struct Process {
 	startup_deadline: Instant,
 	close_deadline: Option<Instant>,
 	announced: bool,
+	taskbar_window: Option<(HWND, bool)>,
 	restore: Option<Placement>,
 	restore_attempts: u8,
 	last_sample: Option<(Placement, Instant)>,
 	last_saved: Option<Placement>,
+	language_shortcut: LanguageShortcut,
 	hotkey: Option<HotkeyRegistration>,
 	hotkey_failed: bool,
 }
@@ -79,6 +90,12 @@ impl Process {
 			.env("ADB", &launch.adb_path)
 			.stdin(Stdio::null())
 			.creation_flags(CREATE_NO_WINDOW);
+
+		let server = launch.executable.with_file_name("scrcpy-server");
+
+		if server.is_file() {
+			command.env("SCRCPY_SERVER_PATH", server);
+		}
 
 		command
 	}
@@ -119,10 +136,12 @@ impl Process {
 			startup_deadline: Instant::now() + START_TIMEOUT,
 			close_deadline: None,
 			announced: false,
+			taskbar_window: None,
 			restore: launch.placement.filter(|placement| placement.valid()),
 			restore_attempts: 0,
 			last_sample: None,
 			last_saved: launch.placement,
+			language_shortcut: launch.language_shortcut,
 			hotkey: None,
 			hotkey_failed: false,
 		})
@@ -138,6 +157,7 @@ impl Process {
 		}
 
 		self.hotkey = None;
+		self.clear_taskbar_group();
 
 		if let Some(window) = find_window(self.child.id(), &self.title) {
 			if let Some(placement) = read_placement(window) {
@@ -181,6 +201,8 @@ impl Process {
 		}
 
 		if let Some(window) = find_window(self.child.id(), &self.title) {
+			self.update_taskbar_group(window);
+
 			if !self.announced {
 				self.announced = true;
 
@@ -203,6 +225,36 @@ impl Process {
 		true
 	}
 
+	fn update_taskbar_group(&mut self, window: HWND) {
+		if self
+			.taskbar_window
+			.is_some_and(|(current, _)| current == window)
+		{
+			return;
+		}
+
+		self.clear_taskbar_group();
+
+		let grouped = match set_window_taskbar_group(window, self.child.id(), true) {
+			Ok(grouped) => grouped,
+			Err(error) => {
+				eprintln!("scrcpy 창의 작업 표시줄 ID를 지정할 수 없습니다. {error}");
+
+				false
+			}
+		};
+
+		self.taskbar_window = Some((window, grouped));
+	}
+
+	fn clear_taskbar_group(&mut self) {
+		if let Some((window, true)) = self.taskbar_window.take()
+			&& let Err(error) = set_window_taskbar_group(window, self.child.id(), false)
+		{
+			eprintln!("scrcpy 창의 작업 표시줄 ID를 해제할 수 없습니다. {error}");
+		}
+	}
+
 	fn update_hotkey(&mut self, window: HWND, updates: &Sender<Update>) {
 		let pid = self.child.id();
 
@@ -217,11 +269,15 @@ impl Process {
 
 		self.hotkey = None;
 
-		match HotkeyRegistration::new(window, pid, updates) {
+		match HotkeyRegistration::new(window, pid, self.language_shortcut, updates) {
 			Ok(hotkey) => self.hotkey = Some(hotkey),
 			Err(error) => {
 				self.hotkey_failed = true;
-				drop(updates.send(Update::HotkeyUnavailable(error)));
+				let message = format!(
+					"{error} 미러링 창에서 {}를 사용하세요.",
+					self.language_shortcut.label(),
+				);
+				drop(updates.send(Update::HotkeyUnavailable(message)));
 			}
 		}
 	}
@@ -292,12 +348,61 @@ impl Process {
 impl Drop for Process {
 	fn drop(&mut self) {
 		self.hotkey = None;
+		self.clear_taskbar_group();
 
 		if !matches!(self.child.try_wait(), Ok(Some(_))) {
 			drop(self.child.kill());
 			drop(self.child.wait());
 		}
 	}
+}
+
+fn set_window_taskbar_group(window: HWND, pid: u32, grouped: bool) -> windows::core::Result<bool> {
+	let mut owner = 0;
+	// PID를 기록할 공간은 유효하며 이미 닫혔거나 다른 프로세스가 소유한 창은 건너뛴다.
+	if unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) } == 0 || owner != pid {
+		return Ok(false);
+	}
+
+	let value = if grouped {
+		// ID는 NUL로 끝나는 정적 UTF-16 문자열이며 복제본은 PROPVARIANT가 해제한다.
+		let string = unsafe { SHStrDupW(APP_USER_MODEL_ID)? };
+
+		PROPVARIANT {
+			Anonymous: PROPVARIANT_0 {
+				Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+					vt: VT_LPWSTR,
+					Anonymous: PROPVARIANT_0_0_0 { pwszVal: string },
+					..Default::default()
+				}),
+			},
+		}
+	} else {
+		PROPVARIANT::default()
+	};
+
+	// 현재 스레드에서 COM을 초기화하고 이 함수에서 속성 저장소를 해제한 뒤 초기화를 정리한다.
+	unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+
+	// 확인된 PID가 소유한 창에만 값을 쓴다. 창 속성은 SetValue에서 즉시 반영된다.
+	let result = unsafe {
+		SHGetPropertyStoreForWindow::<IPropertyStore>(window).and_then(|store| {
+			let owner_thread = GetWindowThreadProcessId(window, Some(&mut owner));
+
+			if owner_thread == 0 || owner != pid {
+				return Ok(false);
+			}
+
+			store.SetValue(&PKEY_AppUserModel_ID, &value)?;
+
+			Ok(true)
+		})
+	};
+
+	// 앞에서 성공한 초기화 호출과 대응하며 속성 저장소는 이미 해제됐다.
+	unsafe { CoUninitialize() };
+
+	result
 }
 
 fn create_job() -> windows::core::Result<OwnedHandle> {
@@ -470,19 +575,178 @@ fn restore_placement(window: HWND, actual: Placement, requested: Placement) -> b
 #[cfg(test)]
 mod tests {
 	use std::env;
+	use std::ffi::OsStr;
+	use std::fs::{self, File};
 	use std::io::{BufRead, BufReader, pipe};
-	use std::process::Stdio;
+	use std::process::{Command, Stdio};
 	use std::sync::mpsc;
 	use std::thread;
 	use std::time::{Duration, Instant};
 
-	use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+	use windows::Win32::Foundation::HWND;
+	use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+	use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToString};
+	use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+	use windows::Win32::UI::Shell::PropertiesSystem::{
+		IPropertyStore, SHGetPropertyStoreForWindow,
+	};
+	use windows::Win32::UI::WindowsAndMessaging::{
+		CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, SW_SHOWNOACTIVATE,
+		SetForegroundWindow, ShowWindow, WM_CLOSE, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+	};
+	use windows::core::{PCWSTR, w};
 
+	use crate::APP_USER_MODEL_ID;
 	use crate::adb::{Adb, DeviceState};
 	use crate::inventory::DeviceKey;
-	use crate::mirror::{Launch, Placement, Update, resolve_executable};
+	use crate::mirror::{LanguageShortcut, Launch, Placement, Update};
+	use crate::tool_path::resolve_executable;
 
-	use super::{Process, find_window, read_placement};
+	use super::{Process, find_window, read_placement, set_window_taskbar_group};
+
+	const TEST_WINDOW_TITLE: &str = "ADB_DEVICE_MANAGER_TEST_TASKBAR_WINDOW_TITLE";
+
+	#[test]
+	fn sets_the_selected_adb_and_adjacent_scrcpy_server_as_absolute_paths() {
+		let directory = tempfile::tempdir().unwrap();
+		let tools = directory.path().join("설치 도구");
+		fs::create_dir(&tools).unwrap();
+
+		let server = tools.join("scrcpy-server");
+		File::create(&server).unwrap();
+
+		let launch = Launch {
+			key: DeviceKey::Usb("usb-1".into()),
+			serial: "usb-1".into(),
+			title: "기기 미러링".into(),
+			adb_path: directory.path().join("별도 ADB").join("adb.exe"),
+			executable: tools.join("scrcpy.exe"),
+			always_on_top: false,
+			placement: None,
+			language_shortcut: LanguageShortcut::default(),
+		};
+		let command = Process::command(&launch);
+
+		assert_eq!(command.get_program(), launch.executable.as_os_str());
+		assert!(command.get_envs().any(|(key, value)| {
+			key == OsStr::new("ADB") && value == Some(launch.adb_path.as_os_str())
+		}));
+		assert!(command.get_envs().any(|(key, value)| {
+			key == OsStr::new("SCRCPY_SERVER_PATH") && value == Some(server.as_os_str())
+		}));
+	}
+
+	#[test]
+	#[ignore = "Windows 데스크톱에서 검증 전용 자식 프로세스의 창을 열어야 함"]
+	fn groups_owned_window_on_taskbar() {
+		let executable = env::current_exe().unwrap();
+		let title = format!("작업 표시줄 검증 {}", std::process::id());
+		let (_, fixture) = concat!(module_path!(), "::taskbar_window_fixture")
+			.split_once("::")
+			.unwrap();
+
+		let mut command = Command::new(&executable);
+		command
+			.args(["--ignored", "--exact", fixture])
+			.env(TEST_WINDOW_TITLE, &title);
+
+		let launch = Launch {
+			key: DeviceKey::Usb("taskbar-test".into()),
+			serial: "taskbar-test".into(),
+			title,
+			adb_path: Default::default(),
+			executable,
+			always_on_top: false,
+			placement: None,
+			language_shortcut: LanguageShortcut::default(),
+		};
+		let mut process = Process::spawn(launch, command, None).unwrap();
+		let pid = process.child.id();
+		let deadline = Instant::now() + Duration::from_secs(5);
+		let window = loop {
+			if let Some(window) = find_window(pid, &process.title) {
+				break window;
+			}
+
+			assert!(Instant::now() < deadline, "검증 창을 열지 못했습니다.");
+			thread::sleep(Duration::from_millis(20));
+		};
+
+		assert!(!set_window_taskbar_group(window, std::process::id(), true).unwrap());
+		assert!(read_test_window_app_id(window).is_empty());
+
+		process.update_taskbar_group(window);
+
+		let mut id = [0; 128];
+		let property = read_test_window_app_id(window);
+		// 조회에 성공한 속성값을 초기화된 UTF-16 버퍼로 복사한다.
+		unsafe { PropVariantToString(&property, &mut id) }.unwrap();
+		let length = id.iter().position(|&code_unit| code_unit == 0).unwrap();
+
+		// APP_USER_MODEL_ID는 정적이며 끝에 NUL이 있다.
+		assert_eq!(&id[..length], unsafe { APP_USER_MODEL_ID.as_wide() });
+
+		process.clear_taskbar_group();
+
+		assert!(read_test_window_app_id(window).is_empty());
+		process.close();
+	}
+
+	#[test]
+	#[ignore = "작업 표시줄 검증에서 생성하는 자식 프로세스 전용"]
+	fn taskbar_window_fixture() {
+		let Ok(title) = env::var(TEST_WINDOW_TITLE) else {
+			return;
+		};
+		let title: Vec<_> = title.encode_utf16().chain([0]).collect();
+
+		// 시스템 STATIC 클래스로 검증 프로세스가 소유할 최상위 창을 만든다.
+		let window = unsafe {
+			CreateWindowExW(
+				WS_EX_NOACTIVATE,
+				w!("STATIC"),
+				PCWSTR(title.as_ptr()),
+				WS_OVERLAPPEDWINDOW,
+				0,
+				0,
+				180,
+				100,
+				None,
+				None,
+				None,
+				None,
+			)
+		}
+		.unwrap();
+		let mut message = MSG::default();
+
+		// 이 스레드가 생성한 창을 활성화 없이 표시하고 해당 창의 메시지를 처리한다.
+		unsafe {
+			let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+
+			while GetMessageW(&mut message, Some(window), 0, 0).0 > 0 {
+				if message.message == WM_CLOSE {
+					break;
+				}
+
+				DispatchMessageW(&message);
+			}
+
+			DestroyWindow(window).unwrap();
+		}
+	}
+
+	fn read_test_window_app_id(window: HWND) -> PROPVARIANT {
+		// 이 스레드에서 COM을 초기화하고 검증 창의 속성 저장소를 반환 전에 해제한다.
+		unsafe {
+			CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+			let property = SHGetPropertyStoreForWindow::<IPropertyStore>(window)
+				.and_then(|store| store.GetValue(&PKEY_AppUserModel_ID));
+			CoUninitialize();
+
+			property.unwrap()
+		}
+	}
 
 	#[test]
 	#[ignore = "연결된 지정 기기와 scrcpy 실행 파일이 필요한 실기기 검증"]
@@ -491,12 +755,14 @@ mod tests {
 			.expect("검증할 기기 serial 환경 변수가 필요합니다.");
 		let adb = env::var("ADB_DEVICE_MANAGER_TEST_ADB_PATH").unwrap_or_default();
 		let scrcpy = env::var("ADB_DEVICE_MANAGER_TEST_SCRCPY_PATH").unwrap_or_default();
-		let adb_path = resolve_executable(&adb, "adb").expect("ADB 실행 파일이 필요합니다.");
+		let adb = Adb::new(&adb);
+		let adb_path = adb
+			.executable()
+			.expect("ADB 실행 파일이 필요합니다.")
+			.to_path_buf();
 		let executable =
 			resolve_executable(&scrcpy, "scrcpy").expect("scrcpy 실행 파일이 필요합니다.");
-		let devices = Adb::new(adb_path.to_str().expect("ADB 경로를 읽을 수 없습니다."))
-			.devices()
-			.expect("ADB 기기 목록 조회에 실패했습니다.");
+		let devices = adb.devices().expect("ADB 기기 목록 조회에 실패했습니다.");
 		assert!(
 			devices
 				.iter()
@@ -518,6 +784,7 @@ mod tests {
 			executable,
 			always_on_top: false,
 			placement: Some(placement),
+			language_shortcut: LanguageShortcut::default(),
 		})
 		.expect("scrcpy 실행에 실패했습니다.");
 		let pid = process.child.id();
@@ -569,20 +836,40 @@ mod tests {
 	#[test]
 	#[ignore = "전경의 전용 scrcpy 창과 지정 기기가 필요한 한/영 입력 전달 검증"]
 	fn forwards_hangul_to_scrcpy_as_shift_space() {
+		check_hangul_forwarding(LanguageShortcut::ShiftSpace);
+	}
+
+	#[test]
+	#[ignore = "전경의 전용 scrcpy 창과 Gboard가 기본 입력기인 지정 기기가 필요한 검증"]
+	fn forwards_hangul_to_scrcpy_as_ctrl_space() {
+		check_hangul_forwarding(LanguageShortcut::CtrlSpace);
+	}
+
+	fn check_hangul_forwarding(expected: LanguageShortcut) {
 		let serial = env::var("ADB_DEVICE_MANAGER_TEST_MIRROR_SERIAL")
 			.expect("검증할 기기 serial 환경 변수가 필요합니다.");
 		let adb = env::var("ADB_DEVICE_MANAGER_TEST_ADB_PATH").unwrap_or_default();
 		let scrcpy = env::var("ADB_DEVICE_MANAGER_TEST_SCRCPY_PATH").unwrap_or_default();
-		let adb_path = resolve_executable(&adb, "adb").expect("ADB 실행 파일이 필요합니다.");
+		let adb = Adb::new(&adb);
+		let adb_path = adb
+			.executable()
+			.expect("ADB 실행 파일이 필요합니다.")
+			.to_path_buf();
 		let executable =
 			resolve_executable(&scrcpy, "scrcpy").expect("scrcpy 실행 파일이 필요합니다.");
-		let devices = Adb::new(adb_path.to_str().expect("ADB 경로를 읽을 수 없습니다."))
-			.devices()
-			.expect("ADB 기기 목록 조회에 실패했습니다.");
+		let devices = adb.devices().expect("ADB 기기 목록 조회에 실패했습니다.");
 		assert!(
 			devices
 				.iter()
 				.any(|device| device.serial == serial && device.state == DeviceState::Online)
+		);
+		let language_shortcut = adb.default_input_method(&serial).as_deref().map_or_else(
+			LanguageShortcut::default,
+			LanguageShortcut::from_input_method,
+		);
+		assert_eq!(
+			language_shortcut, expected,
+			"지정 기기의 기본 입력기를 확인해 주세요."
 		);
 
 		let launch = Launch {
@@ -593,6 +880,7 @@ mod tests {
 			executable,
 			always_on_top: true,
 			placement: None,
+			language_shortcut,
 		};
 		let (reader, writer) = pipe().expect("테스트 진단 파이프를 만들 수 없습니다.");
 		let stderr = writer
@@ -601,7 +889,9 @@ mod tests {
 		let (reports, received) = mpsc::channel();
 		let capture = thread::spawn(move || {
 			for line in BufReader::new(reader).lines().map_while(Result::ok) {
-				if is_shift_space_report(&line) && reports.send(()).is_err() {
+				if is_language_shortcut_report(&line, language_shortcut)
+					&& reports.send(()).is_err()
+				{
 					break;
 				}
 			}
@@ -653,7 +943,8 @@ mod tests {
 
 		assert!(
 			first && second,
-			"scrcpy에서 Shift+Space UHID 보고서 두 건을 확인하지 못했습니다."
+			"scrcpy에서 {} UHID 보고서 두 건을 확인하지 못했습니다.",
+			language_shortcut.label(),
 		);
 	}
 
@@ -674,18 +965,22 @@ mod tests {
 		panic!("테스트 미러링 창을 전경에서 확인하지 못했습니다.");
 	}
 
-	fn is_shift_space_report(line: &str) -> bool {
+	fn is_language_shortcut_report(line: &str, shortcut: LanguageShortcut) -> bool {
 		let Some((_, report)) = line
 			.split_once("UHID input [")
 			.and_then(|(_, data)| data.split_once(']'))
 		else {
 			return false;
 		};
+		let expected = match shortcut {
+			LanguageShortcut::ShiftSpace => b"02002c0000000000",
+			LanguageShortcut::CtrlSpace => b"01002c0000000000",
+		};
 
 		report
 			.bytes()
 			.filter(|byte| byte.is_ascii_hexdigit())
 			.map(|byte| byte.to_ascii_lowercase())
-			.eq(b"02002c0000000000".iter().copied())
+			.eq(expected.iter().copied())
 	}
 }

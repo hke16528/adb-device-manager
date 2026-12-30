@@ -10,6 +10,7 @@ use crate::adb::Transport;
 use crate::inventory::{DeviceRow, RowStatus};
 use crate::worker::Request;
 
+use super::pairing::pairing_label;
 use super::theme::{ButtonTone, Palette, button, icon};
 use super::{BackToDevice, DeviceManager, Filter, Panel};
 
@@ -90,7 +91,7 @@ impl DeviceManager {
 							.icon(icon("icons/plus.svg"))
 							.label("무선 페어링")
 							.on_click(cx.listener(|view, _, window, cx| {
-								view.open_panel(Panel::Pair, window, cx)
+								view.open_general_pair(window, cx)
 							})),
 					)
 					.child(
@@ -226,14 +227,29 @@ impl DeviceManager {
 			(colors.pale_accent, colors.accent)
 		};
 		let transport_name = transport_label(transport);
-		let model = row.model_label().filter(|model| *model != row.title());
+		let pairing = self.snapshot.pairing_status(row).map(pairing_label);
+		let accessibility_label = match pairing {
+			Some(pairing) => format!(
+				"{} · {} · {pairing} (이 PC의 ADB 기록)",
+				row.title(),
+				status_label(row.status)
+			),
+			None => format!("{} · {}", row.title(), status_label(row.status)),
+		};
+		let model_label = row.model_label();
+		let model = model_label.filter(|model| *model != row.title());
+		let address_priority = transport == Transport::Wifi
+			&& !row.registered
+			&& model_label.is_none()
+			&& row.endpoint.is_some();
 		let secondary = model
 			.map(str::to_owned)
 			.or_else(|| row.endpoint.map(|address| address.to_string()));
-		let summary = secondary.map_or_else(
-			|| transport_name.to_owned(),
-			|value| format!("{transport_name} · {value}"),
-		);
+		let summary = match secondary {
+			Some(value) if address_priority => value,
+			Some(value) => format!("{transport_name} · {value}"),
+			None => transport_name.to_owned(),
+		};
 
 		let tone = if selected {
 			ButtonTone::Secondary
@@ -248,7 +264,7 @@ impl DeviceManager {
 
 		button(format!("device-{:?}", row.key), tone, colors, cx)
 			.aria_selected(selected)
-			.accessibility_label(format!("{} · {}", row.title(), status_label(row.status)))
+			.accessibility_label(accessibility_label)
 			.w_full()
 			.h(px(78.))
 			.flex_shrink_0()
@@ -315,7 +331,10 @@ impl DeviceManager {
 											.flex_shrink_0()
 											.text_color(colors.muted),
 									)
-									.child(div().min_w_0().truncate().child(summary)),
+									.child(div().min_w_0().truncate().child(summary))
+									.when_some(pairing, |view, label| {
+										view.child(div().ml_auto().flex_shrink_0().child(label))
+									}),
 							),
 					),
 			)
@@ -424,6 +443,7 @@ impl DeviceManager {
 impl Render for DeviceManager {
 	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		self.sync_selection(window, cx);
+		self.sync_pair_address(window, cx);
 
 		let colors = Palette::new(cx);
 		let width = px((f32::from(window.viewport_size().width) * 0.333).clamp(300., 430.));
@@ -443,6 +463,10 @@ impl Render for DeviceManager {
 			.on_action(cx.listener(|view, _: &BackToDevice, window, cx| {
 				if view.panel != Panel::Details {
 					view.open_panel(Panel::Details, window, cx);
+				} else if view.alias_editing {
+					view.cancel_alias(window, cx);
+				} else if view.forget_target.take().is_some() {
+					cx.notify();
 				}
 			}))
 			.size_full()

@@ -1,8 +1,7 @@
 mod reverse;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,11 +11,13 @@ use async_channel::{Receiver as EventReceiver, Sender as EventSender};
 use crate::adb::{Adb, Device, DeviceState, Service, ServiceKind, Transport, parse_endpoint};
 use crate::inventory::{DeviceKey, DeviceRow, Registration, RowStatus, device_rows};
 use crate::mirror::{
-	self, Controller as MirrorController, Launch as MirrorLaunch, Update as MirrorUpdate,
+	self, Controller as MirrorController, LanguageShortcut, Launch as MirrorLaunch,
+	Update as MirrorUpdate,
 };
 use crate::reconnect::{Progress as ReconnectProgress, Reconnect};
 use crate::reverse::{ReversePanel, Rule};
 use crate::settings::{Settings, SettingsStore};
+use crate::tool_path::resolve_executable;
 
 use self::reverse::ReverseState;
 
@@ -68,6 +69,7 @@ pub(crate) enum Event {
 pub(crate) struct Snapshot {
 	pub(crate) rows: Vec<DeviceRow>,
 	pub(crate) pairing_services: Vec<Service>,
+	pairings: HashMap<DeviceKey, PairingObservation>,
 	pub(crate) settings: Settings,
 	pub(crate) adb_issue: Option<String>,
 	pub(crate) discovery_issue: Option<String>,
@@ -76,6 +78,31 @@ pub(crate) struct Snapshot {
 	pub(crate) mirror_issue: Option<String>,
 	pub(crate) reverse: ReversePanel,
 	pub(crate) reconnect: Vec<ReconnectProgress>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PairingStatus {
+	Paired,
+	Unpaired,
+	Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PairingObservation {
+	guid: String,
+	status: PairingStatus,
+}
+
+impl Snapshot {
+	pub(crate) fn pairing_status(&self, row: &DeviceRow) -> Option<PairingStatus> {
+		self.pairings.get(&row.key).map(|pairing| pairing.status)
+	}
+
+	pub(crate) fn pairing_guid(&self, row: &DeviceRow) -> Option<&str> {
+		self.pairings
+			.get(&row.key)
+			.map(|pairing| pairing.guid.as_str())
+	}
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,6 +116,7 @@ pub(crate) enum MirrorPhase {
 pub(crate) struct MirrorSession {
 	pub(crate) key: DeviceKey,
 	pub(crate) phase: MirrorPhase,
+	pub(crate) language_shortcut: LanguageShortcut,
 }
 
 pub(crate) struct WorkerChannels {
@@ -102,6 +130,7 @@ struct Worker {
 	store: Option<SettingsStore>,
 	devices: Vec<Device>,
 	services: Vec<Service>,
+	paired_guids: Option<HashSet<String>>,
 	adb_issue: Option<String>,
 	discovery_issue: Option<String>,
 	storage_issue: Option<String>,
@@ -130,6 +159,7 @@ impl Worker {
 			store,
 			devices: Vec::new(),
 			services: Vec::new(),
+			paired_guids: None,
 			adb_issue: None,
 			discovery_issue: None,
 			storage_issue,
@@ -242,12 +272,15 @@ impl Worker {
 
 		if self.adb_issue.is_some() {
 			self.services.clear();
+			self.paired_guids = None;
 			self.discovery_issue = None;
 
 			return;
 		}
 
-		match self.adb().services() {
+		let adb = self.adb();
+
+		match adb.services() {
 			Ok(services) => {
 				self.services = services;
 				self.discovery_issue = None;
@@ -258,6 +291,25 @@ impl Worker {
 			}
 		}
 
+		let has_wireless = self
+			.services
+			.iter()
+			.any(|service| service.kind == ServiceKind::Connect)
+			|| self
+				.devices
+				.iter()
+				.any(|device| device.instance().is_some())
+			|| self
+				.settings
+				.devices
+				.iter()
+				.any(|record| matches!(record.key, DeviceKey::Wifi(_)));
+
+		self.paired_guids = if has_wireless {
+			adb.paired_guids()
+		} else {
+			None
+		};
 		self.update_registrations();
 	}
 
@@ -524,11 +576,7 @@ impl Worker {
 	}
 
 	fn register(&mut self, key: &DeviceKey, alias: String) -> Result<String, String> {
-		let alias = alias.trim();
-
-		if alias.chars().count() > 60 {
-			return Err("별칭은 60자 이내로 입력해 주세요.".into());
-		}
+		let alias = registration_alias(&alias)?;
 
 		let row = self
 			.find_row(key)
@@ -560,24 +608,13 @@ impl Worker {
 		let scrcpy_path = scrcpy_path.trim();
 
 		if !adb_path.is_empty() {
-			let path = Path::new(adb_path);
-
-			if !path.is_absolute() || !path.is_file() {
-				return Err("ADB 실행 파일의 전체 경로를 입력해 주세요.".into());
-			}
-
-			if cfg!(windows)
-				&& !path
-					.extension()
-					.is_some_and(|suffix| suffix.eq_ignore_ascii_case("exe"))
-			{
-				return Err("Windows용 adb.exe 파일을 지정해 주세요.".into());
-			}
-
-			Adb::new(adb_path).devices()?;
+			let adb = Adb::new(adb_path);
+			adb.executable()
+				.map_err(|_| "ADB 실행 파일의 전체 경로를 입력해 주세요.")?;
+			adb.devices()?;
 		}
 
-		if !scrcpy_path.is_empty() && mirror::resolve_executable(scrcpy_path, "scrcpy").is_none() {
+		if !scrcpy_path.is_empty() && resolve_executable(scrcpy_path, "scrcpy").is_none() {
 			return Err("scrcpy 실행 파일의 전체 경로를 입력해 주세요.".into());
 		}
 
@@ -602,6 +639,9 @@ impl Worker {
 
 		self.refresh_devices();
 
+		let adb = self.adb();
+		let adb_path = adb.executable()?.to_path_buf();
+
 		let row = self
 			.find_row(key)
 			.filter(|row| row.status == RowStatus::Online)
@@ -613,10 +653,14 @@ impl Worker {
 			.take(60)
 			.collect::<String>();
 		let serial = row.serial.ok_or("기기의 ADB 식별자를 찾을 수 없습니다.")?;
-		let adb_path = mirror::resolve_executable(&self.settings.adb_path, "adb")
-			.ok_or("미러링에서 사용할 ADB 경로를 설정해 주세요.")?;
-		let executable = mirror::resolve_executable(&self.settings.mirror.executable, "scrcpy")
-			.ok_or("설정에서 scrcpy.exe 경로를 지정해 주세요.")?;
+		let executable = resolve_executable(&self.settings.mirror.executable, "scrcpy").ok_or(
+			"scrcpy 실행 파일을 찾을 수 없습니다. 함께 설치된 scrcpy, 시스템 PATH 또는 설정의 전체 경로를 확인해 주세요.",
+		)?;
+
+		let language_shortcut = adb.default_input_method(&serial).as_deref().map_or_else(
+			LanguageShortcut::default,
+			LanguageShortcut::from_input_method,
+		);
 
 		self.mirror.send(mirror::Command::Launch(MirrorLaunch {
 			key: key.clone(),
@@ -626,10 +670,12 @@ impl Worker {
 			executable,
 			always_on_top: self.settings.mirror.always_on_top,
 			placement: self.settings.mirror.placement(key),
+			language_shortcut,
 		}))?;
 		self.mirrors.push(MirrorSession {
 			key: key.clone(),
 			phase: MirrorPhase::Starting,
+			language_shortcut,
 		});
 		self.mirror_issue = None;
 
@@ -773,8 +819,8 @@ impl Worker {
 		}
 	}
 
-	fn adb(&self) -> Adb<'_> {
-		Adb::new(self.settings.adb_executable())
+	fn adb(&self) -> Adb {
+		Adb::new(&self.settings.adb_path)
 	}
 
 	fn find_row(&self, key: &DeviceKey) -> Option<DeviceRow> {
@@ -793,9 +839,19 @@ impl Worker {
 	fn snapshot(&self) -> Snapshot {
 		let rows = self.rows();
 		let reconnect = self.reconnect.progress(&rows, Instant::now());
+		let pairings = rows
+			.iter()
+			.filter_map(|row| {
+				let pairing =
+					pairing_observation_for(row, &self.services, self.paired_guids.as_ref())?;
+
+				Some((row.key.clone(), pairing))
+			})
+			.collect();
 
 		Snapshot {
 			rows,
+			pairings,
 			pairing_services: self
 				.services
 				.iter()
@@ -812,6 +868,37 @@ impl Worker {
 			reconnect,
 		}
 	}
+}
+
+fn registration_alias(alias: &str) -> Result<&str, &'static str> {
+	let alias = alias.trim();
+
+	if alias.chars().count() > 60 {
+		return Err("별칭은 60자 이내로 입력해 주세요.");
+	}
+
+	Ok(alias)
+}
+fn pairing_observation_for(
+	row: &DeviceRow,
+	services: &[Service],
+	paired_guids: Option<&HashSet<String>>,
+) -> Option<PairingObservation> {
+	let guid = row.tls_guid(services)?;
+	let status = if row.online_tls_guid(services) == Some(guid) {
+		PairingStatus::Paired
+	} else {
+		match paired_guids {
+			Some(guids) if guids.contains(guid) => PairingStatus::Paired,
+			Some(_) => PairingStatus::Unpaired,
+			None => PairingStatus::Unknown,
+		}
+	};
+
+	Some(PairingObservation {
+		guid: guid.to_owned(),
+		status,
+	})
 }
 
 pub(crate) fn start() -> std::io::Result<WorkerChannels> {
@@ -833,4 +920,197 @@ pub(crate) fn start() -> std::io::Result<WorkerChannels> {
 pub(crate) fn endpoint_from_input(input: &str) -> Result<SocketAddr, String> {
 	parse_endpoint(input.trim())
 		.ok_or_else(|| "IP 주소와 포트를 함께 입력해 주세요. 예시 192.168.0.10:37099".into())
+}
+
+#[cfg(test)]
+mod tests {
+	use std::collections::HashSet;
+
+	use crate::adb::{Device, DeviceState, Service, ServiceKind, Transport};
+	use crate::inventory::{DeviceKey, DeviceRow, Registration, device_rows};
+
+	use super::{PairingStatus, Snapshot, pairing_observation_for, registration_alias};
+
+	fn pairing_status_for(
+		row: &DeviceRow,
+		services: &[Service],
+		paired_guids: Option<&HashSet<String>>,
+	) -> Option<PairingStatus> {
+		pairing_observation_for(row, services, paired_guids).map(|pairing| pairing.status)
+	}
+
+	#[test]
+	fn snapshot_exposes_the_advertised_guid_for_address_rows_only_while_it_matches() {
+		let endpoint = "192.0.2.3:32333".parse().unwrap();
+		let registration = [Registration {
+			key: DeviceKey::Address(endpoint),
+			alias: String::new(),
+			model: None,
+			product_name: None,
+			endpoint: Some(endpoint),
+			manually_disconnected: false,
+			reconnect_authorized: false,
+		}];
+		let services = [Service {
+			instance: "adb-fixture-9yJtc".into(),
+			kind: ServiceKind::Connect,
+			endpoint,
+		}];
+		let rows = device_rows(&registration, &[], &services, true);
+		let row = &rows[0];
+		let pairing = pairing_observation_for(row, &services, Some(&HashSet::new())).unwrap();
+		let snapshot = Snapshot {
+			pairings: [(row.key.clone(), pairing)].into(),
+			..Snapshot::default()
+		};
+
+		assert_eq!(
+			snapshot.pairing_guid(row),
+			Some(services[0].instance.as_str())
+		);
+		assert_eq!(snapshot.pairing_status(row), Some(PairingStatus::Unpaired));
+		assert_eq!(pairing_observation_for(row, &[], None), None);
+
+		let other_service = Service {
+			instance: "adb-different-9yJtc".into(),
+			..services[0].clone()
+		};
+
+		assert_eq!(
+			pairing_observation_for(row, &[services[0].clone(), other_service], None),
+			None
+		);
+	}
+
+	#[test]
+	fn reports_known_unknown_and_unpaired_wireless_guid() {
+		let services = [Service {
+			instance: "adb-example-4HDeG".into(),
+			kind: ServiceKind::Connect,
+			endpoint: "192.0.2.3:32333".parse().unwrap(),
+		}];
+		let rows = device_rows(&[], &[], &services, true);
+		let row = &rows[0];
+		let other_hosts = HashSet::from(["adb-example".to_owned()]);
+		let known_hosts = HashSet::from([services[0].instance.clone()]);
+
+		assert_eq!(
+			pairing_status_for(row, &services, None),
+			Some(PairingStatus::Unknown)
+		);
+		assert_eq!(
+			pairing_status_for(row, &services, Some(&other_hosts)),
+			Some(PairingStatus::Unpaired),
+		);
+		assert_eq!(
+			pairing_status_for(row, &services, Some(&known_hosts)),
+			Some(PairingStatus::Paired),
+		);
+	}
+
+	#[test]
+	fn blank_registration_alias_preserves_the_product_model_or_identifier() {
+		let key = DeviceKey::Usb("usb-test".into());
+
+		for (model, product_name, expected_title) in [
+			(
+				Some("SM-T510"),
+				Some("갤럭시 탭 A 10.1 (2019)"),
+				"갤럭시 탭 A 10.1 (2019)",
+			),
+			(Some("Test_Tablet"), None, "Test Tablet"),
+			(None, None, "usb-test"),
+		] {
+			let saved = [Registration {
+				key: key.clone(),
+				alias: "이전 별칭".into(),
+				model: model.map(str::to_owned),
+				product_name: product_name.map(str::to_owned),
+				endpoint: None,
+				manually_disconnected: false,
+				reconnect_authorized: false,
+			}];
+			let rows = device_rows(&saved, &[], &[], true);
+
+			assert_eq!(rows[0].title(), "이전 별칭");
+
+			for input in ["", " \t\u{3000} "] {
+				let mut registration = rows[0].registration();
+				registration.alias = registration_alias(input).unwrap().to_owned();
+				let updated = device_rows(&[registration], &[], &[], true);
+
+				assert!(updated[0].alias.is_empty());
+				assert_eq!(updated[0].title(), expected_title);
+				assert_eq!(updated[0].model, rows[0].model);
+				assert_eq!(updated[0].product_name, rows[0].product_name);
+			}
+		}
+	}
+	#[test]
+	fn recognizes_online_tls_and_excludes_usb_and_legacy_addresses() {
+		let devices = [
+			Device {
+				serial: "adb-example-4HDeG._adb-tls-connect._tcp.local.".into(),
+				state: DeviceState::Online,
+				transport: Transport::Wifi,
+				model: None,
+				product_name: None,
+				transport_id: None,
+			},
+			Device {
+				serial: "192.0.2.3:5555".into(),
+				state: DeviceState::Online,
+				transport: Transport::Wifi,
+				model: None,
+				product_name: None,
+				transport_id: None,
+			},
+			Device {
+				serial: "usb-device".into(),
+				state: DeviceState::Online,
+				transport: Transport::Usb,
+				model: None,
+				product_name: None,
+				transport_id: None,
+			},
+		];
+		let rows = device_rows(&[], &devices, &[], true);
+
+		for row in &rows {
+			let status = pairing_status_for(row, &[], None);
+
+			match &row.key {
+				DeviceKey::Wifi(_) => assert_eq!(status, Some(PairingStatus::Paired)),
+				_ => assert_eq!(status, None),
+			}
+		}
+	}
+
+	#[test]
+	fn saved_address_and_online_legacy_session_do_not_prove_pairing() {
+		let endpoint = "192.0.2.3:5555".parse().unwrap();
+		let registration = [Registration {
+			key: DeviceKey::Wifi("adb-example-4HDeG".into()),
+			alias: String::new(),
+			model: None,
+			product_name: None,
+			endpoint: Some(endpoint),
+			manually_disconnected: false,
+			reconnect_authorized: true,
+		}];
+		let devices = [Device {
+			serial: endpoint.to_string(),
+			state: DeviceState::Online,
+			transport: Transport::Wifi,
+			model: None,
+			product_name: None,
+			transport_id: None,
+		}];
+		let rows = device_rows(&registration, &devices, &[], true);
+
+		assert_eq!(
+			pairing_status_for(&rows[0], &[], Some(&HashSet::new())),
+			Some(PairingStatus::Unpaired),
+		);
+	}
 }

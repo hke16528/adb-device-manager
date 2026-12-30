@@ -8,10 +8,12 @@ use gpui_component::tooltip::Tooltip;
 
 use crate::adb::Transport;
 use crate::inventory::{DeviceRow, RowStatus};
+use crate::mirror::LanguageShortcut;
 use crate::reconnect::{Phase, Progress, Trigger};
-use crate::worker::{MirrorPhase, Request};
+use crate::worker::{MirrorPhase, PairingStatus, Request};
 
 use super::layout::{status_badge, transport_label};
+use super::pairing::pairing_label;
 use super::theme::{ButtonTone, Palette, button, icon};
 use super::{DeviceManager, Filter, Panel};
 
@@ -24,12 +26,12 @@ impl DeviceManager {
 			.snapshot
 			.mirrors
 			.iter()
-			.find(|session| session.key == row.key)
-			.map(|session| session.phase);
+			.find(|session| session.key == row.key);
 		let subtitle = row.identity_subtitle().join(" · ");
-		let title = row.title();
-		let full_title = title.clone();
 		let full_subtitle = subtitle.clone();
+		let pairing = self.snapshot.pairing_status(row);
+		let compact_pairing =
+			row.status == RowStatus::Online && pairing == Some(PairingStatus::Paired);
 		let progress = self
 			.snapshot
 			.reconnect
@@ -57,17 +59,7 @@ impl DeviceManager {
 									.flex()
 									.flex_col()
 									.gap_1()
-									.child(
-										div()
-											.id("selected-device-title")
-											.font_weight(FontWeight::BOLD)
-											.text_size(px(24.))
-											.truncate()
-											.tooltip(move |window, cx| {
-												Tooltip::new(full_title.clone()).build(window, cx)
-											})
-											.child(title),
-									)
+									.child(self.render_device_title(row, colors, cx))
 									.when(!subtitle.is_empty(), |view| {
 										view.child(
 											div()
@@ -82,12 +74,46 @@ impl DeviceManager {
 										)
 									}),
 							)
-							.child(div().pt_1().child(status_badge(row.status, colors))),
+							.child(
+								div()
+									.pt_1()
+									.flex()
+									.flex_col()
+									.flex_shrink_0()
+									.items_end()
+									.gap_1()
+									.child(status_badge(row.status, colors))
+									.when(compact_pairing, |view| {
+										view.child(
+											div()
+												.id("connected-pairing-status")
+												.text_xs()
+												.text_color(colors.muted)
+												.tooltip(|window, cx| {
+													Tooltip::new("이 PC의 ADB 기록 기준")
+														.build(window, cx)
+												})
+												.child(pairing_label(PairingStatus::Paired)),
+										)
+									}),
+							),
 					)
-					.child(self.render_actions(row, mirror, colors, cx))
+					.when_some(pairing.filter(|_| !compact_pairing), |view, status| {
+						view.child(self.render_pairing_status(row, status, colors, cx))
+					})
+					.child(self.render_actions(
+						row,
+						mirror.map(|session| session.phase),
+						colors,
+						cx,
+					))
 					.when(
 						row.status == RowStatus::Online || mirror.is_some(),
-						|view| view.child(mirror_shortcuts(colors, cx)),
+						|view| {
+							let language_shortcut = mirror.map(|session| session.language_shortcut);
+
+							view.child(mirror_shortcuts(language_shortcut, colors, cx))
+						},
 					)
 					.when(row.status == RowStatus::Unauthorized, |view| {
 						view.child(
@@ -108,7 +134,62 @@ impl DeviceManager {
 					}),
 			)
 			.child(self.render_device_info(row, colors, cx))
-			.child(self.render_registration(row.registered, row.key.clone(), cx))
+			.when(
+				row.registered
+					|| row.status == RowStatus::Online
+					|| !self.snapshot.settings.reverse.rules(&row.key).is_empty(),
+				|view| view.child(self.render_reverse_summary(row, cx)),
+			)
+	}
+
+	fn render_pairing_status(
+		&self,
+		row: &DeviceRow,
+		status: PairingStatus,
+		colors: Palette,
+		cx: &Context<Self>,
+	) -> Div {
+		let key = row.key.clone();
+		let (ink, label, tone) = match status {
+			PairingStatus::Paired => (colors.online, "다시 페어링", ButtonTone::Secondary),
+			PairingStatus::Unpaired => (colors.caution, "페어링", ButtonTone::Primary),
+			PairingStatus::Unknown => (colors.muted, "페어링", ButtonTone::Secondary),
+		};
+
+		div()
+			.flex()
+			.flex_wrap()
+			.items_center()
+			.justify_between()
+			.gap_2()
+			.child(
+				div()
+					.flex()
+					.flex_wrap()
+					.items_center()
+					.gap_2()
+					.text_sm()
+					.child(
+						div()
+							.text_color(ink)
+							.font_weight(FontWeight::SEMIBOLD)
+							.child(pairing_label(status)),
+					)
+					.child(
+						div()
+							.text_color(colors.muted)
+							.child("이 PC의 ADB 기록 기준"),
+					),
+			)
+			.child(
+				button("pair-selected-device", tone, colors, cx)
+					.h(px(30.))
+					.label(label)
+					.disabled(self.busy)
+					.on_click(cx.listener(move |view, _, window, cx| {
+						view.open_device_pair(&key, window, cx)
+					})),
+			)
 	}
 
 	fn render_unselected(&self, colors: Palette, cx: &Context<Self>) -> Div {
@@ -214,14 +295,13 @@ impl DeviceManager {
 				row.status,
 				RowStatus::Offline | RowStatus::Disconnected | RowStatus::Discovered
 			);
-		let can_reverse =
-			row.registered || online || !self.snapshot.settings.reverse.rules(&row.key).is_empty();
 		let mirror_tone = if online || mirror.is_some() {
 			ButtonTone::Primary
 		} else {
 			ButtonTone::Plain
 		};
-		let connection_tone = if reconnect_usb || connect_wifi {
+		let unpaired = self.snapshot.pairing_status(row) == Some(PairingStatus::Unpaired);
+		let connection_tone = if (reconnect_usb || connect_wifi) && !unpaired {
 			ButtonTone::Primary
 		} else {
 			ButtonTone::Secondary
@@ -266,14 +346,6 @@ impl DeviceManager {
 						view.request(request, cx);
 					})),
 			)
-			.when(can_reverse, |view| {
-				view.child(
-					button("open-reverse", ButtonTone::Secondary, colors, cx)
-						.icon(icon("icons/arrow-left-right.svg"))
-						.label("포트 매핑")
-						.on_click(cx.listener(|view, _, window, cx| view.open_reverse(window, cx))),
-				)
-			})
 			.when(wifi && row.serial.is_some(), |view| {
 				view.child(
 					button("device-disconnect", ButtonTone::Plain, colors, cx)
@@ -301,10 +373,26 @@ impl DeviceManager {
 			.gap_2()
 			.child(
 				div()
-					.font_weight(FontWeight::BOLD)
-					.text_size(px(16.))
-					.child("기기 정보"),
+					.flex()
+					.items_center()
+					.justify_between()
+					.gap_2()
+					.child(
+						div()
+							.font_weight(FontWeight::BOLD)
+							.text_size(px(16.))
+							.child("기기 정보"),
+					)
+					.child(self.render_registration_action(row, colors, cx)),
 			)
+			.when(self.forget_target.as_ref() == Some(&row.key), |view| {
+				view.child(
+					div()
+						.text_sm()
+						.text_color(colors.caution)
+						.child("등록 및 별칭을 삭제합니다. 저장된 포트 매핑은 유지됩니다."),
+				)
+			})
 			.child(information(
 				"연결 방식",
 				transport_label(row.key.transport()),
@@ -383,7 +471,12 @@ pub(super) fn panel_title(
 		)
 }
 
-fn mirror_shortcuts(colors: Palette, cx: &Context<DeviceManager>) -> Div {
+fn mirror_shortcuts(
+	language_shortcut: Option<LanguageShortcut>,
+	colors: Palette,
+	cx: &Context<DeviceManager>,
+) -> Div {
+	let language_key = language_shortcut.map_or("한/영 키", LanguageShortcut::label);
 	let group = |label, key| {
 		div()
 			.flex()
@@ -397,10 +490,10 @@ fn mirror_shortcuts(colors: Palette, cx: &Context<DeviceManager>) -> Div {
 	div().flex().flex_wrap().items_center().gap_x_3().gap_y_1().text_size(px(13.)).text_color(colors.muted)
 		.child(div().flex().items_center().gap_2()
 			.child(svg().path("icons/keyboard.svg").size(px(16.)).text_color(colors.muted))
-			.child(group("한/영 전환", "Shift+Space")))
+			.child(group("한/영 전환", language_key)))
 		.child(group("붙여넣기", "Ctrl+V"))
 		.child(button("mirror-keyboard-help", ButtonTone::Plain, colors, cx).h(px(24.)).px_1().text_size(px(12.))
-			.tooltip("미러링 창에서 왼쪽 Alt+K로 물리 키보드 설정을 엽니다. 한글 전환 방식은 기기 설정을 따르며 왼쪽 Alt+V로도 붙여넣을 수 있습니다.")
+			.tooltip("미러링 창의 한/영 키는 상세 화면에 표시된 단축키를 보냅니다. 기기 입력기를 바꿨다면 미러링을 다시 여세요. 왼쪽 Alt+K로 물리 키보드 설정을 열고, 왼쪽 Alt+V로 붙여넣을 수 있습니다.")
 			.child(group("키보드 설정", "Alt+K")))
 }
 

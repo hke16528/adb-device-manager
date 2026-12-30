@@ -3,13 +3,19 @@ use gpui::{Context, Div, FontWeight, ParentElement, Styled, Window, div, px, svg
 use gpui_component::input::Input;
 use gpui_component::{ActiveTheme, Disableable};
 
-use crate::inventory::{DeviceKey, RowStatus};
-use crate::reverse::Rule;
+use crate::inventory::{DeviceKey, DeviceRow, RowStatus};
+use crate::reverse::{ReversePanel, Rule};
 use crate::worker::Request;
 
 use super::details::{panel_title, surface};
 use super::theme::{ButtonTone, Palette, button, icon};
-use super::{DeviceManager, Panel};
+use super::{DeviceManager, Notice, Panel};
+
+struct ReverseRow {
+	rule: Rule,
+	saved: bool,
+	status: String,
+}
 
 impl DeviceManager {
 	pub(super) fn open_reverse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -21,19 +27,87 @@ impl DeviceManager {
 			self.edit_reverse(None, window, cx);
 		}
 
-		self.reverse_target = Some(key.clone());
-		self.observe_reverse(Some(key), cx);
+		self.reverse_target = Some(key);
 		self.open_panel(Panel::Reverse, window, cx);
 	}
 
-	pub(super) fn observe_reverse(&mut self, key: Option<DeviceKey>, cx: &mut Context<Self>) {
-		if !self
-			.worker
-			.as_ref()
-			.is_some_and(|worker| worker.send(Request::ObserveReverse(key)).is_ok())
-		{
-			self.set_error("포트 매핑 상태를 조회할 수 없습니다.".into(), cx);
+	pub(super) fn sync_reverse_observer(&mut self) {
+		let target = match self.panel {
+			Panel::Details => self.selected_row().map(|row| row.key.clone()),
+			Panel::Reverse => self.reverse_target.clone(),
+			_ => None,
+		};
+
+		if self.observed_reverse == target {
+			return;
 		}
+
+		self.observed_reverse = target.clone();
+
+		if let Some(worker) = &self.worker
+			&& worker.send(Request::ObserveReverse(target)).is_err()
+		{
+			self.notice = Some(Notice {
+				text: "포트 매핑 상태를 조회할 수 없습니다.".into(),
+				error: true,
+			});
+		}
+	}
+
+	pub(super) fn render_reverse_summary(&self, row: &DeviceRow, cx: &Context<Self>) -> Div {
+		let colors = Palette::new(cx);
+		let online = row.status == RowStatus::Online;
+		let panel = self.observed_reverse_panel(&row.key);
+		let saved = self.snapshot.settings.reverse.rules(&row.key);
+		let rows = reverse_rows(saved, panel, online);
+
+		surface(colors)
+			.flex()
+			.flex_col()
+			.gap_2()
+			.child(
+				div()
+					.flex()
+					.items_center()
+					.justify_between()
+					.gap_2()
+					.child(div().font_weight(FontWeight::SEMIBOLD).child("포트 매핑"))
+					.child(
+						button("manage-reverse", ButtonTone::Secondary, colors, cx)
+							.icon(icon("icons/arrow-left-right.svg"))
+							.label("관리")
+							.on_click(
+								cx.listener(|view, _, window, cx| view.open_reverse(window, cx)),
+							),
+					),
+			)
+			.when(rows.is_empty(), |view| {
+				view.child(
+					div()
+						.text_sm()
+						.text_color(colors.muted)
+						.child(empty_reverse_message(online, panel)),
+				)
+			})
+			.children(rows.into_iter().map(|row| {
+				div()
+					.flex()
+					.flex_wrap()
+					.items_center()
+					.justify_between()
+					.gap_2()
+					.rounded_md()
+					.bg(colors.canvas)
+					.p_2()
+					.child(div().text_sm().child(rule_summary(row.rule)))
+					.child(div().text_xs().text_color(colors.muted).child(row.status))
+			}))
+	}
+
+	fn observed_reverse_panel(&self, key: &DeviceKey) -> Option<&ReversePanel> {
+		let panel = &self.snapshot.reverse;
+
+		(panel.device.as_ref() == Some(key)).then_some(panel)
 	}
 
 	pub(super) fn render_reverse(&self, cx: &Context<Self>) -> Div {
@@ -43,36 +117,11 @@ impl DeviceManager {
 		let row = self.snapshot.rows.iter().find(|row| row.key == *key);
 		let online = row.is_some_and(|row| row.status == RowStatus::Online);
 		let colors = Palette::new(cx);
-		let panel =
-			(self.snapshot.reverse.device.as_ref() == Some(key)).then_some(&self.snapshot.reverse);
-		let active = panel.map_or(&[][..], |panel| panel.active.as_slice());
+		let panel = self.observed_reverse_panel(key);
 		let saved = self.snapshot.settings.reverse.rules(key);
 		let restore_key = key.clone();
 		let title = row.map_or_else(|| key.identifier(), |row| row.title());
-
-		let saved_rows = saved.iter().map(|rule| {
-			let mapping = active
-				.iter()
-				.find(|mapping| mapping.device_port == rule.device_port);
-			let status = match mapping {
-				Some(mapping) if mapping.tcp_rule() == Some(*rule) => "적용됨".into(),
-				Some(mapping) => format!("충돌 · 현재 {} 사용 중", mapping.target()),
-				None if online => "저장됨".into(),
-				None => "연결 대기".into(),
-			};
-
-			self.render_rule(key, *rule, true, status, cx)
-		});
-		let live_rows: Vec<_> = active
-			.iter()
-			.filter_map(|mapping| {
-				let rule = mapping.tcp_rule()?;
-
-				(!saved.contains(&rule))
-					.then(|| self.render_rule(key, rule, false, "외부에서 설정됨".into(), cx))
-			})
-			.collect();
-		let empty = saved.is_empty() && live_rows.is_empty();
+		let rows = reverse_rows(saved, panel, online);
 
 		surface(colors)
 			.flex()
@@ -139,12 +188,12 @@ impl DeviceManager {
 					)
 				},
 			)
-			.when(empty, |view| {
+			.when(rows.is_empty(), |view| {
 				view.child(
 					div()
 						.text_color(cx.theme().muted_foreground)
 						.text_sm()
-						.child("표시할 TCP 매핑이 없습니다."),
+						.child(empty_reverse_message(online, panel)),
 				)
 			})
 			.child(
@@ -152,8 +201,7 @@ impl DeviceManager {
 					.flex()
 					.flex_col()
 					.gap_2()
-					.children(saved_rows)
-					.children(live_rows),
+					.children(rows.into_iter().map(|row| self.render_rule(key, row, cx))),
 			)
 	}
 
@@ -234,17 +282,15 @@ impl DeviceManager {
 			})
 	}
 
-	fn render_rule(
-		&self,
-		key: &DeviceKey,
-		rule: Rule,
-		saved: bool,
-		status: String,
-		cx: &Context<Self>,
-	) -> Div {
+	fn render_rule(&self, key: &DeviceKey, row: ReverseRow, cx: &Context<Self>) -> Div {
+		let ReverseRow {
+			rule,
+			saved,
+			status,
+		} = row;
 		let key = key.clone();
 		let prefix = if saved { "saved" } else { "active" };
-		let summary = format!("기기 {} → PC {}", rule.device_port, rule.pc_port);
+		let summary = rule_summary(rule);
 		let colors = Palette::new(cx);
 
 		div()
@@ -352,4 +398,56 @@ impl DeviceManager {
 			self.reverse_pending = Some((device, rule));
 		}
 	}
+}
+
+fn reverse_rows(saved: &[Rule], panel: Option<&ReversePanel>, online: bool) -> Vec<ReverseRow> {
+	let active = panel
+		.filter(|panel| online && panel.error.is_none())
+		.map_or(&[][..], |panel| panel.active.as_slice());
+	let saved_rows = saved.iter().map(|rule| {
+		let mapping = active
+			.iter()
+			.find(|mapping| mapping.device_port == rule.device_port);
+		let status = match mapping {
+			Some(mapping) if mapping.tcp_rule() == Some(*rule) => "적용됨".into(),
+			Some(mapping) => format!("충돌 · 현재 {} 사용 중", mapping.target()),
+			None if !online => "연결 대기".into(),
+			None if panel.is_none() => "조회 중".into(),
+			None if panel.is_some_and(|panel| panel.error.is_some()) => "조회 실패".into(),
+			None => "저장됨".into(),
+		};
+
+		ReverseRow {
+			rule: *rule,
+			saved: true,
+			status,
+		}
+	});
+	let external_rows = active.iter().filter_map(|mapping| {
+		let rule = mapping.tcp_rule()?;
+
+		(!saved.contains(&rule)).then(|| ReverseRow {
+			rule,
+			saved: false,
+			status: "외부에서 설정됨".into(),
+		})
+	});
+
+	saved_rows.chain(external_rows).collect()
+}
+
+fn empty_reverse_message(online: bool, panel: Option<&ReversePanel>) -> &'static str {
+	if !online {
+		return "저장한 포트 매핑이 없습니다.";
+	}
+
+	match panel {
+		None => "포트 매핑 조회 중",
+		Some(panel) if panel.error.is_some() => "포트 매핑을 조회할 수 없습니다.",
+		_ => "표시할 TCP 매핑이 없습니다.",
+	}
+}
+
+fn rule_summary(rule: Rule) -> String {
+	format!("기기 {} → PC {}", rule.device_port, rule.pc_port)
 }

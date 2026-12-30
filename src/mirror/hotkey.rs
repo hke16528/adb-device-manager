@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Weak};
 use std::thread;
@@ -7,7 +8,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-	MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_HANGUL, VK_LSHIFT, VK_SPACE,
+	MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VIRTUAL_KEY, VK_HANGUL, VK_LCONTROL, VK_LSHIFT,
+	VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
 	EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, MSG,
@@ -15,12 +17,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 	WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
 };
 
-use super::Update;
+use super::{LanguageShortcut, Update};
 
-const HOTKEY_ID: i32 = 1;
+const MAX_HOTKEY_ID: i32 = 0xbfff;
 const WAKE_MESSAGE: u32 = WM_APP + 1;
-const HOTKEY_UNAVAILABLE: &str =
-	"한/영 키를 등록할 수 없습니다. 미러링 창에서 Shift+Space를 사용하세요.";
+const HOTKEY_UNAVAILABLE: &str = "한/영 키를 등록할 수 없습니다.";
+static NEXT_HOTKEY_ID: AtomicI32 = AtomicI32::new(0);
 
 thread_local! {
 	static THREAD: RefCell<Weak<HotkeyThread>> = const { RefCell::new(Weak::new()) };
@@ -33,9 +35,16 @@ struct Target {
 	pid: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TrackedWindow {
+	target: Target,
+	shortcut: LanguageShortcut,
+	hotkey_id: i32,
+}
+
 pub(super) struct Registration {
 	thread: Arc<HotkeyThread>,
-	target: Target,
+	window: TrackedWindow,
 }
 
 struct HotkeyThread {
@@ -44,20 +53,25 @@ struct HotkeyThread {
 }
 
 enum Action {
-	Track(Target),
-	Untrack(Target),
+	Track(TrackedWindow),
+	Untrack(TrackedWindow),
 	Shutdown,
 }
 
 struct HotkeyState {
-	windows: Vec<Target>,
-	registered: Option<Target>,
-	failed: Option<Target>,
+	windows: Vec<TrackedWindow>,
+	registered: Option<TrackedWindow>,
+	failed: Option<TrackedWindow>,
 	updates: Sender<Update>,
 }
 
 impl Registration {
-	pub(super) fn new(window: HWND, pid: u32, updates: &Sender<Update>) -> Result<Self, String> {
+	pub(super) fn new(
+		window: HWND,
+		pid: u32,
+		shortcut: LanguageShortcut,
+		updates: &Sender<Update>,
+	) -> Result<Self, String> {
 		let thread = THREAD.with(|slot| {
 			if let Some(thread) = slot.borrow().upgrade() {
 				return Ok(thread);
@@ -68,17 +82,26 @@ impl Registration {
 
 			Ok::<_, String>(thread)
 		})?;
-		let target = Target {
-			window: window.0 as usize,
-			pid,
+		// 전경 창이 바뀐 뒤 큐에 남은 키 메시지가 새 창으로 전달되지 않도록 창마다 ID를 사용한다.
+		let hotkey_id = NEXT_HOTKEY_ID
+			.fetch_add(1, Ordering::Relaxed)
+			.rem_euclid(MAX_HOTKEY_ID)
+			+ 1;
+		let window = TrackedWindow {
+			target: Target {
+				window: window.0 as usize,
+				pid,
+			},
+			shortcut,
+			hotkey_id,
 		};
-		thread.send(Action::Track(target))?;
+		thread.send(Action::Track(window))?;
 
-		Ok(Self { thread, target })
+		Ok(Self { thread, window })
 	}
 
 	pub(super) fn matches(&self, window: HWND, pid: u32) -> bool {
-		self.target
+		self.window.target
 			== (Target {
 				window: window.0 as usize,
 				pid,
@@ -87,14 +110,21 @@ impl Registration {
 
 	#[cfg(test)]
 	pub(super) fn trigger_for_test(&self) -> Result<bool, String> {
-		if foreground() != Some(self.target) {
+		if foreground() != Some(self.window.target) {
 			return Ok(false);
 		}
 
 		let key = LPARAM(isize::try_from(u32::from(VK_HANGUL.0) << 16).unwrap_or_default());
 		// 실제 키보드에는 입력을 주입하지 않고 전용 테스트 스레드의 메시지 큐만 사용한다.
-		unsafe { PostThreadMessageW(self.thread.id, WM_HOTKEY, WPARAM(HOTKEY_ID as usize), key) }
-			.map_err(|error| format!("한/영 테스트 메시지 전송 실패. {error}"))?;
+		unsafe {
+			PostThreadMessageW(
+				self.thread.id,
+				WM_HOTKEY,
+				WPARAM(self.window.hotkey_id as usize),
+				key,
+			)
+		}
+		.map_err(|error| format!("한/영 테스트 메시지 전송 실패. {error}"))?;
 
 		Ok(true)
 	}
@@ -102,7 +132,7 @@ impl Registration {
 
 impl Drop for Registration {
 	fn drop(&mut self) {
-		drop(self.thread.send(Action::Untrack(self.target)));
+		drop(self.thread.send(Action::Untrack(self.window)));
 	}
 }
 
@@ -179,7 +209,12 @@ impl Drop for HotkeyThread {
 
 impl HotkeyState {
 	fn synchronize(&mut self) {
-		let target = foreground().filter(|target| self.windows.contains(target));
+		let target = foreground().and_then(|target| {
+			self.windows
+				.iter()
+				.find(|window| window.target == target)
+				.copied()
+		});
 
 		if target == self.registered && self.failed.is_none()
 			|| target.is_some() && target == self.failed
@@ -192,47 +227,47 @@ impl HotkeyState {
 
 		if let Some(target) = target {
 			// 포커스가 앱이 연 미러링 창에 있을 때만 현재 스레드에서 등록한다.
-			if unsafe { RegisterHotKey(None, HOTKEY_ID, MOD_NOREPEAT, u32::from(VK_HANGUL.0)) }
-				.is_ok()
+			if unsafe {
+				RegisterHotKey(None, target.hotkey_id, MOD_NOREPEAT, u32::from(VK_HANGUL.0))
+			}
+			.is_ok()
 			{
 				self.registered = Some(target);
 			} else {
 				self.failed = Some(target);
-				drop(
-					self.updates
-						.send(Update::HotkeyUnavailable(HOTKEY_UNAVAILABLE.into())),
+				let message = format!(
+					"{HOTKEY_UNAVAILABLE} 미러링 창에서 {}를 사용하세요.",
+					target.shortcut.label(),
 				);
+				drop(self.updates.send(Update::HotkeyUnavailable(message)));
 			}
 		}
 	}
 
 	fn unregister(&mut self) {
-		if self.registered.take().is_some() {
+		if let Some(window) = self.registered.take() {
 			// 등록한 스레드와 키 ID가 동일하다.
-			drop(unsafe { UnregisterHotKey(None, HOTKEY_ID) });
+			drop(unsafe { UnregisterHotKey(None, window.hotkey_id) });
 		}
 	}
 
-	fn forward(&mut self) {
-		let Some(target) = self.registered else {
+	fn forward(&mut self, hotkey_id: usize) {
+		let Some(target) = self
+			.registered
+			.filter(|window| window.hotkey_id as usize == hotkey_id)
+		else {
 			return;
 		};
 
-		if foreground() != Some(target) || !self.windows.contains(&target) {
+		if foreground() != Some(target.target) || !self.windows.contains(&target) {
 			self.synchronize();
 
 			return;
 		}
 
-		let window = HWND(target.window as *mut core::ffi::c_void);
-		let messages = [
-			(WM_KEYDOWN, VK_LSHIFT),
-			(WM_KEYDOWN, VK_SPACE),
-			(WM_KEYUP, VK_SPACE),
-			(WM_KEYUP, VK_LSHIFT),
-		];
+		let window = HWND(target.target.window as *mut core::ffi::c_void);
 
-		for (message, key) in messages {
+		for (message, key) in key_messages(target.shortcut) {
 			let flags = if message == WM_KEYUP { -0x3fff_ffff } else { 1 };
 
 			// 스캔 코드 0을 사용하면 SDL이 가상 키로 처리한다. 대상 창은 직전에 HWND와 PID를 함께 확인했다.
@@ -246,14 +281,30 @@ impl HotkeyState {
 			}
 			.is_err()
 			{
-				drop(self.updates.send(Update::HotkeyUnavailable(
-					"미러링 창에 한/영 전환 입력을 전달하지 못했습니다.".into(),
-				)));
+				let message = format!(
+					"미러링 창에 한/영 전환 입력을 전달하지 못했습니다. 미러링 창에서 {}를 사용하세요.",
+					target.shortcut.label(),
+				);
+				drop(self.updates.send(Update::HotkeyUnavailable(message)));
 
 				return;
 			}
 		}
 	}
+}
+
+fn key_messages(shortcut: LanguageShortcut) -> [(u32, VIRTUAL_KEY); 4] {
+	let modifier = match shortcut {
+		LanguageShortcut::ShiftSpace => VK_LSHIFT,
+		LanguageShortcut::CtrlSpace => VK_LCONTROL,
+	};
+
+	[
+		(WM_KEYDOWN, modifier),
+		(WM_KEYDOWN, VK_SPACE),
+		(WM_KEYUP, VK_SPACE),
+		(WM_KEYUP, modifier),
+	]
 }
 
 fn run(commands: Receiver<Action>) {
@@ -276,10 +327,9 @@ fn run(commands: Receiver<Action>) {
 		}
 
 		if message.message == WM_HOTKEY
-			&& message.wParam.0 == HOTKEY_ID as usize
 			&& ((message.lParam.0 >> 16) & 0xffff) == isize::from(VK_HANGUL.0 as i16)
 		{
-			with_state(HotkeyState::forward);
+			with_state(|state| state.forward(message.wParam.0));
 		}
 	}
 }
@@ -317,4 +367,34 @@ fn foreground() -> Option<Target> {
 		window: window.0 as usize,
 		pid,
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LCONTROL, VK_LSHIFT, VK_SPACE};
+	use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP};
+
+	use super::{LanguageShortcut, key_messages};
+
+	#[test]
+	fn sends_the_selected_modifier_before_and_after_space() {
+		assert_eq!(
+			key_messages(LanguageShortcut::ShiftSpace),
+			[
+				(WM_KEYDOWN, VK_LSHIFT),
+				(WM_KEYDOWN, VK_SPACE),
+				(WM_KEYUP, VK_SPACE),
+				(WM_KEYUP, VK_LSHIFT),
+			],
+		);
+		assert_eq!(
+			key_messages(LanguageShortcut::CtrlSpace),
+			[
+				(WM_KEYDOWN, VK_LCONTROL),
+				(WM_KEYDOWN, VK_SPACE),
+				(WM_KEYUP, VK_SPACE),
+				(WM_KEYUP, VK_LCONTROL),
+			],
+		);
+	}
 }
