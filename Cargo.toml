@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[build-dependencies]
+embed-resource = "=3.0.12"
+
 [dependencies]
 async-channel = "2"
 gpui = "=0.3.0"
