@@ -3,7 +3,10 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
 !include "LogicLib.nsh"
+!include "nsDialogs.nsh"
+!include "WordFunc.nsh"
 !include "x64.nsh"
 
 !ifdef TEST_INSTALL
@@ -11,61 +14,274 @@ SetCompressor /SOLID lzma
 	!define INSTALL_DIR "${TEST_INSTALL_DIR}"
 	!define START_MENU_DIR "${TEST_SHORTCUT_DIR}\Start Menu"
 	!define DESKTOP_DIR "${TEST_SHORTCUT_DIR}\Desktop"
+	!define UNINSTALL_KEY "Software\ADB Device Manager Installer Test\Uninstall"
+	!define MACHINE_REGISTRY_ROOT HKCU
+	!define MACHINE_UNINSTALL_KEY "Software\ADB Device Manager Installer Test\AllUsers\Uninstall"
+	!define MACHINE_INSTALL_DIR "${TEST_INSTALL_DIR} (모든 사용자)"
 !else
 	!define APP_NAME "ADB Device Manager"
 	!define INSTALL_DIR "$LOCALAPPDATA\Programs\${APP_NAME}"
 	!define START_MENU_DIR "$SMPROGRAMS"
 	!define DESKTOP_DIR "$DESKTOP"
 	!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
+	!define MACHINE_REGISTRY_ROOT HKLM
+	!define MACHINE_UNINSTALL_KEY "${UNINSTALL_KEY}"
+	!define MACHINE_INSTALL_DIR "$PROGRAMFILES64\${APP_NAME}"
 !endif
 !define APP_EXE "adb-device-manager.exe"
+!define APP_PUBLISHER "DEV HKE"
+!define APP_ICON "${__FILEDIR__}\..\..\assets\windows\app.ico"
+
+!define MUI_ICON "${APP_ICON}"
+!define MUI_UNICON "${APP_ICON}"
 
 Name "${APP_NAME}"
 OutFile "${OUTPUT_FILE}"
 InstallDir "${INSTALL_DIR}"
 
-!insertmacro MUI_PAGE_WELCOME
+Var RegisteredDirectory
+Var InstalledVersion
+Var NewerVersionInstalled
+Var DirectoryError
+Var DirectoryExists
+Var AllUsersRadio
+Var InstallForAll
+!ifndef TEST_INSTALL
+	Var ElevatedInstallation
+!endif
+Var ScopeDescription
+Var SetupMutex
+Var StartMenuDirectory
+Var DesktopDirectory
+
+!define MUI_CUSTOMFUNCTION_ABORT CloseNewerVersionOnAbort
+Page custom ShowInstallScope SelectInstallScope
+Page custom ShowNewerVersionPage CloseNewerVersionPage
+!define MUI_DIRECTORYPAGE_TEXT_TOP "ADB Device Manager를 설치할 새 폴더 또는 빈 폴더를 선택하세요."
+!define MUI_DIRECTORYPAGE_VERIFYONLEAVE
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipRegisteredInstallationPage
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE VerifySelectedDirectory
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Korean"
 
-!macro LockInstaller
-	System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\${APP_NAME} Setup") p .r3 ?e'
-	Pop $2
+VIProductVersion "${APP_VERSION}.0"
+VIAddVersionKey /LANG=${LANG_KOREAN} "CompanyName" "${APP_PUBLISHER}"
+VIAddVersionKey /LANG=${LANG_KOREAN} "FileDescription" "${APP_NAME} 설치 및 제거"
+VIAddVersionKey /LANG=${LANG_KOREAN} "FileVersion" "${APP_VERSION}"
+VIAddVersionKey /LANG=${LANG_KOREAN} "LegalCopyright" ""
+VIAddVersionKey /LANG=${LANG_KOREAN} "ProductName" "${APP_NAME}"
+VIAddVersionKey /LANG=${LANG_KOREAN} "ProductVersion" "${APP_VERSION}"
 
-	${If} $3 == 0
-	${OrIf} $2 == 183
-		MessageBox MB_OK|MB_ICONEXCLAMATION "다른 ${APP_NAME} 설치 또는 제거가 진행 중입니다." /SD IDOK
-		SetErrorLevel 2
-		Abort
+!macro InspectInstallDirectory FUNCTION_NAME
+Function ${FUNCTION_NAME}
+	StrCpy $DirectoryError "드라이브의 최상위 폴더가 아닌 로컬 설치 경로를 선택하세요."
+	StrCpy $DirectoryExists 0
+	StrCpy $0 $INSTDIR 2 1
+
+	${If} $0 != ":\"
+		Return
 	${EndIf}
+
+	; NSIS GetFullPathName은 새 설치 폴더처럼 마지막 항목이 없으면 실패할 수 있다.
+	System::Call 'kernel32::GetFullPathNameW(w "$INSTDIR", i ${NSIS_MAX_STRLEN}, w .r1, p 0) i .r0'
+
+	${If} $0 <= 3
+	${OrIf} $0 >= ${NSIS_MAX_STRLEN}
+		Return
+	${EndIf}
+
+	StrCpy $0 $1 1 -1
+
+	${If} $0 == "\"
+		StrCpy $1 $1 -1
+	${EndIf}
+
+	StrCpy $0 $1 3
+	System::Call 'kernel32::GetDriveTypeW(w r0) i .r0'
+
+	${If} $0 != 2
+	${AndIf} $0 != 3
+	${AndIf} $0 != 6
+		Return
+	${EndIf}
+
+	StrCpy $INSTDIR $1
+	StrCpy $DirectoryError "설치 폴더에 접근할 수 없습니다. 다른 폴더를 선택하세요."
+	System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i .r0 ?e'
+	Pop $1
+
+	${If} $0 == -1
+		${If} $1 == 2
+		${OrIf} $1 == 3
+			StrCpy $DirectoryError ""
+		${EndIf}
+
+		Return
+	${EndIf}
+
+	; 기존 설치 파일을 링크의 대상 경로에서 수정하거나 제거하는 일을 방지한다.
+	IntOp $1 $0 & 0x410
+
+	${If} $1 = 16
+		StrCpy $DirectoryExists 1
+		StrCpy $DirectoryError ""
+	${EndIf}
+FunctionEnd
 !macroend
 
-Function .onInit
-	${IfNot} ${RunningX64}
-		MessageBox MB_OK|MB_ICONSTOP "이 설치 파일에는 64비트 Windows가 필요합니다." /SD IDOK
-		SetErrorLevel 2
+!insertmacro InspectInstallDirectory "InspectInstallDirectory"
+!insertmacro InspectInstallDirectory "un.InspectInstallDirectory"
+
+Function CheckInstallDirectory
+	Call InspectInstallDirectory
+
+	${If} $DirectoryError != ""
+		Return
+	${EndIf}
+
+	Call CheckScopeDestination
+
+	${If} $DirectoryError != ""
+	${OrIf} $DirectoryExists == 0
+		Return
+	${EndIf}
+
+	${If} $RegisteredDirectory != ""
+		; 본체가 누락된 설치도 남아 있는 제거기로 설치 폴더인지 확인한다.
+		System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\uninstall.exe") i .r0'
+		IntOp $1 $0 & 0x410
+
+		${If} $1 == 0
+			Return
+		${EndIf}
+	${EndIf}
+
+	${If} $InstallForAll == 1
+		StrCpy $DirectoryError "모든 사용자 설치에는 아직 없는 새 폴더를 선택하세요."
+
+		Return
+	${EndIf}
+
+	StrCpy $DirectoryError "설치 폴더를 확인할 수 없습니다. 새 폴더 또는 빈 폴더를 선택하세요."
+	ClearErrors
+	FindFirst $0 $1 "$INSTDIR\*"
+	IfErrors done
+
+next:
+	${If} $1 != "."
+	${AndIf} $1 != ".."
+		FindClose $0
+
+		Return
+	${EndIf}
+
+	FindNext $0 $1
+	IfErrors 0 next
+
+	FindClose $0
+	StrCpy $DirectoryError ""
+	ClearErrors
+
+done:
+FunctionEnd
+
+Function SkipRegisteredInstallationPage
+	${If} $RegisteredDirectory != ""
+		Abort
+	${EndIf}
+FunctionEnd
+
+Function VerifySelectedDirectory
+	Call CheckInstallDirectory
+
+	${If} $DirectoryError != ""
+		MessageBox MB_OK|MB_ICONEXCLAMATION "$DirectoryError$\r$\n$\r$\n$INSTDIR" /SD IDOK
 		Abort
 	${EndIf}
 
-	SetShellVarContext current
-	StrCpy $INSTDIR "${INSTALL_DIR}"
-	!insertmacro LockInstaller
 FunctionEnd
 
-Function un.onInit
-	SetShellVarContext current
+Function ConfirmExistingInstallation
+	${VersionCompare} "${APP_VERSION}" "$InstalledVersion" $0
 
-	${If} $INSTDIR != "${INSTALL_DIR}"
-		MessageBox MB_OK|MB_ICONSTOP "${APP_NAME} 설치 폴더에서 제거 프로그램을 실행하세요." /SD IDOK
-		SetErrorLevel 2
+	${If} $0 == 2
+		${If} ${Silent}
+			SetErrorLevel 2
+			Abort
+		${EndIf}
+
+		StrCpy $NewerVersionInstalled 1
+
+		Return
+	${EndIf}
+
+	${If} $0 == 0
+		StrCpy $0 "같은 버전을 다시 설치하시겠습니까?"
+	${Else}
+		StrCpy $0 "새 버전으로 업데이트하시겠습니까?"
+	${EndIf}
+
+	MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$0$\r$\n$\r$\n현재 버전: $InstalledVersion$\r$\n설치 파일 버전: ${APP_VERSION}$\r$\n설치 범위: $ScopeDescription$\r$\n설치 경로: $INSTDIR" /SD IDNO IDYES confirmed
+	SetErrorLevel 1
+	Quit
+
+confirmed:
+FunctionEnd
+
+Function ShowNewerVersionPage
+	${If} $NewerVersionInstalled != 1
 		Abort
 	${EndIf}
 
-	!insertmacro LockInstaller
+	nsDialogs::Create 1018
+	Pop $0
+
+	${If} $0 == error
+		SetErrorLevel 2
+		Quit
+	${EndIf}
+
+	!insertmacro MUI_HEADER_TEXT "설치 안내" "설치된 버전을 확인했습니다."
+
+	${NSD_CreateLabel} 0 5u 100% 24u "더 최신 버전이 이미 설치되어 있어 설치할 필요가 없습니다."
+	Pop $0
+	${NSD_CreateLabel} 0 33u 100% 35u "현재 버전: $InstalledVersion$\r$\n설치 파일 버전: ${APP_VERSION}$\r$\n설치 범위: $ScopeDescription"
+	Pop $0
+	${NSD_CreateLabel} 0 76u 100% 12u "설치 경로"
+	Pop $0
+	${NSD_CreateText} 0 90u 100% 13u "$INSTDIR"
+	Pop $0
+	SendMessage $0 ${EM_SETREADONLY} 1 0
+
+	GetDlgItem $0 $HWNDPARENT 1
+	SendMessage $0 ${WM_SETTEXT} 0 "STR:닫기"
+	GetDlgItem $0 $HWNDPARENT 2
+	ShowWindow $0 ${SW_HIDE}
+	GetDlgItem $0 $HWNDPARENT 3
+	ShowWindow $0 ${SW_HIDE}
+
+	nsDialogs::Show
 FunctionEnd
+
+Function CloseNewerVersionPage
+	SetErrorLevel 0
+	Quit
+FunctionEnd
+
+Function CloseNewerVersionOnAbort
+	${If} $NewerVersionInstalled == 1
+		Call CloseNewerVersionPage
+	${EndIf}
+FunctionEnd
+
+!ifndef TEST_INSTALL
+	!include "${__FILEDIR__}\machine-location.nsh"
+!endif
+!include "${__FILEDIR__}\install-scope.nsh"
 
 !macro CheckFileForWrite FUNCTION_NAME
 Function ${FUNCTION_NAME}
@@ -137,6 +353,14 @@ Section "${APP_NAME}"
 	!macroundef ToolFile
 	IfErrors failed
 
+	Call CheckInstallDirectory
+
+	${If} $DirectoryError != ""
+		MessageBox MB_OK|MB_ICONSTOP "$DirectoryError$\r$\n$\r$\n$INSTDIR" /SD IDOK
+		SetErrorLevel 2
+		Abort
+	${EndIf}
+
 	!insertmacro UseAppFile "CheckReplacement"
 	!macro ToolFile FILE_NAME
 		StrCpy $0 "$INSTDIR\tools\${FILE_NAME}"
@@ -147,6 +371,14 @@ Section "${APP_NAME}"
 	!macroundef ToolFile
 
 	ClearErrors
+	!ifndef TEST_INSTALL
+		${If} $InstallForAll == 1
+		${AndIf} $DirectoryExists == 0
+			Call CreateMachineDirectory
+			IfErrors failed
+		${EndIf}
+	!endif
+
 	SetOutPath "$INSTDIR"
 	CreateDirectory "$INSTDIR\tools"
 	IfErrors failed
@@ -163,22 +395,17 @@ Section "${APP_NAME}"
 	ClearErrors
 	WriteUninstaller "$INSTDIR\uninstall.exe"
 	!ifdef TEST_INSTALL
-		CreateDirectory "${START_MENU_DIR}"
-		CreateDirectory "${DESKTOP_DIR}"
+		CreateDirectory "$StartMenuDirectory"
+		CreateDirectory "$DesktopDirectory"
 	!endif
-	CreateShortcut "${START_MENU_DIR}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
-	CreateShortcut "${DESKTOP_DIR}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+	CreateShortcut "$StartMenuDirectory\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+	CreateShortcut "$DesktopDirectory\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
 
-	!ifndef TEST_INSTALL
-		WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
-		WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
-		WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE}"
-		WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
-		WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
-		WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
-		WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
-		WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
-	!endif
+	${If} $InstallForAll == 1
+		!insertmacro RegisterInstallation "${MACHINE_REGISTRY_ROOT}" "${MACHINE_UNINSTALL_KEY}"
+	${Else}
+		!insertmacro RegisterInstallation "HKCU" "${UNINSTALL_KEY}"
+	${EndIf}
 	IfErrors failed done
 
 failed:
@@ -207,20 +434,29 @@ Section "Uninstall"
 	!macroend
 	!include "${TOOL_LIST}"
 	!macroundef ToolFile
-	Delete "${DESKTOP_DIR}\${APP_NAME}.lnk"
-	Delete "${START_MENU_DIR}\${APP_NAME}.lnk"
+	Delete "$DesktopDirectory\${APP_NAME}.lnk"
+	Delete "$StartMenuDirectory\${APP_NAME}.lnk"
 	IfErrors failed
 
 	Delete "$INSTDIR\uninstall.exe"
 	IfErrors failed
 
 	!ifdef TEST_INSTALL
-		RMDir "${DESKTOP_DIR}"
-		RMDir "${START_MENU_DIR}"
-		RMDir "${TEST_SHORTCUT_DIR}"
-	!else
-		DeleteRegKey HKCU "${UNINSTALL_KEY}"
+		RMDir "$DesktopDirectory"
+		RMDir "$StartMenuDirectory"
+
+		${If} $InstallForAll == 1
+			RMDir "${TEST_SHORTCUT_DIR} (모든 사용자)"
+		${Else}
+			RMDir "${TEST_SHORTCUT_DIR}"
+		${EndIf}
 	!endif
+
+	${If} $InstallForAll == 1
+		DeleteRegKey ${MACHINE_REGISTRY_ROOT} "${MACHINE_UNINSTALL_KEY}"
+	${Else}
+		DeleteRegKey HKCU "${UNINSTALL_KEY}"
+	${EndIf}
 
 	RMDir "$INSTDIR\tools"
 	RMDir "$INSTDIR"
