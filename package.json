@@ -5,6 +5,7 @@
     "start": "cargo run",
     "dev": "cargo run",
     "build": "cargo build",
+    "installer": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File installer/windows/build.ps1",
     "test": "cargo test",
     "check": "cargo fmt --check && cargo clippy --all-targets -- -D warnings"
   }
