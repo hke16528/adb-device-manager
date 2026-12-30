@@ -6,9 +6,12 @@ Rust, GPUI, GPUI Component로 네이티브 화면을 구성합니다. 기기 통
 
 ## Windows x64에서 설치하기
 
-1. `ADB-Device-Manager-0.1.0-windows-x64-setup.exe`를 실행합니다. 설치 파일은 코드 서명되지 않았습니다.
-2. 현재 사용자 계정의 `%LOCALAPPDATA%\Programs\ADB Device Manager`에 설치됩니다. 설치를 마친 뒤 시작 메뉴나 바탕 화면에서 **ADB Device Manager**를 엽니다.
-3. 제거하려면 Windows **설정 → 앱 → 설치된 앱**에서 **ADB Device Manager**를 제거합니다. 제거 후에도 `%LOCALAPPDATA%\ADB Device Manager\settings.json`의 설정은 보존됩니다.
+1. `ADB-Device-Manager-0.1.1-windows-x64-setup.exe`를 실행합니다. 설치 파일은 코드 서명되지 않았습니다.
+2. **설치 범위 선택**에서 **현재 사용자만** 또는 **모든 사용자**를 선택합니다. 기본 선택은 **현재 사용자만**입니다. 모든 사용자 설치와 제거에는 관리자 권한이 필요합니다.
+3. 처음 설치할 때 **설치 위치 선택**에서 폴더를 지정합니다. 개인 설치의 기본 위치는 `%LOCALAPPDATA%\Programs\ADB Device Manager`이며 새 폴더나 빈 폴더를 선택할 수 있습니다. 모든 사용자 설치의 기본 위치는 `%ProgramFiles%\ADB Device Manager`이며 일반 사용자가 수정할 수 없는 상위 폴더 아래에 새 폴더를 지정합니다.
+4. 선택한 범위에 이미 설치된 경우 두 버전과 설치 경로를 확인합니다. 새 버전이면 업데이트, 같은 버전이면 재설치를 선택할 수 있습니다. **예**를 선택하면 기존 경로에 설치합니다. 더 최신 버전이 이미 설치되어 있으면 안내를 확인하고 설치 마법사를 닫습니다.
+5. 설치를 마친 뒤 시작 메뉴나 바탕 화면에서 **ADB Device Manager**를 엽니다.
+6. 제거하려면 Windows **설정 → 앱 → 설치된 앱**에서 **ADB Device Manager**를 제거합니다. 제거 후에도 `%LOCALAPPDATA%\ADB Device Manager\settings.json`의 설정은 보존됩니다.
 
 설치본에는 ADB와 scrcpy가 포함됩니다. 앱은 **설정**에 입력한 실행 파일의 전체 경로를 우선 사용합니다. 경로를 비워 두면 앱 실행 파일 옆 `tools` 폴더에서 찾고, 거기에 없으면 시스템 PATH를 검색합니다. 기존에 지정한 경로가 잘못되었으면 **설정**에서 해당 값을 비우고 저장해 자동 검색을 사용하세요.
 
@@ -27,7 +30,7 @@ pnpm installer
 - scrcpy 4.1 공식 Windows x64 배포판에서 `scrcpy.exe`, 공식 `adb.exe`, `scrcpy-server`, DLL과 `LICENSE.txt`를 앱 옆 `tools` 폴더에 넣습니다. [scrcpy 4.1 공식 배포](https://github.com/Genymobile/scrcpy/releases/tag/v4.1)
 - 설치 파일을 만들 때 기존 `makensis.exe`를 사용합니다. 설치된 컴파일러를 찾지 못하면 NSIS 3.13 포터블을 다운로드합니다. [Tauri 미러의 NSIS 3.13 ZIP](https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip)
 
-설치 파일 이름에 `Cargo.toml`의 앱 버전을 사용합니다. 현재 산출물은 `dist/ADB-Device-Manager-0.1.0-windows-x64-setup.exe`입니다.
+설치 파일 이름에 `Cargo.toml`의 앱 버전을 사용합니다. 현재 산출물은 `dist/ADB-Device-Manager-0.1.1-windows-x64-setup.exe`입니다.
 
 ## 소스에서 개발 실행
 
