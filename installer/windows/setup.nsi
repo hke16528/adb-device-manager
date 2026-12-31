@@ -304,14 +304,60 @@ FunctionEnd
 !insertmacro CheckFileForWrite "CheckExistingFile"
 !insertmacro CheckFileForWrite "un.CheckExistingFile"
 
+Function MapComparisonFile
+	StrCpy $3 0
+	System::Call 'kernel32::CreateFileW(w r6, i 0x80000000, i 7, p 0, i 3, i 128, p 0) p .r5'
+
+	${If} $5 == -1
+		Return
+	${EndIf}
+
+	System::Call 'kernel32::GetFileSize(p r5, *i .r8) i .r4'
+
+	; 32비트 설치 프로그램에서 128MiB 이하의 파일만 읽기 전용으로 매핑한다.
+	${If} $8 == 0
+	${AndIf} $4 > 0
+	${AndIf} $4 <= 0x08000000
+		System::Call 'kernel32::CreateFileMappingW(p r5, p 0, i 2, i 0, i 0, p 0) p .r7'
+
+		${If} $7 != 0
+			System::Call 'kernel32::MapViewOfFile(p r7, i 4, i 0, i 0, p r4) p .r3'
+			System::Call 'kernel32::CloseHandle(p r7)'
+		${EndIf}
+	${EndIf}
+
+	System::Call 'kernel32::CloseHandle(p r5)'
+FunctionEnd
+
 Function CheckReplacement
 	IfFileExists "$0" 0 done
 
-	; 같은 구성 요소를 그대로 두어 실행 중인 번들 ADB와 충돌하지 않도록 한다.
-	nsExec::Exec '"$SYSDIR\fc.exe" /B "$1" "$0"'
-	Pop $2
+	; 같은 구성 요소는 실행 중인 번들 ADB와 충돌하지 않도록 유지한다.
+	StrCpy $6 $1
+	Call MapComparisonFile
+	StrCpy $R0 $3
+	StrCpy $R1 $4
+	StrCpy $6 $0
+	Call MapComparisonFile
+	StrCpy $2 0
 
-	${If} $2 == 0
+	${If} $R0 != 0
+	${AndIf} $3 != 0
+	${AndIf} $R1 == $4
+		; 첫 차이에서 비교를 끝내고 바이트별 차이를 출력하지 않는다.
+		System::Call 'ntdll::RtlCompareMemory(p r10, p r3, p r4) p .r2'
+	${EndIf}
+
+	${If} $3 != 0
+		System::Call 'kernel32::UnmapViewOfFile(p r3)'
+	${EndIf}
+
+	${If} $R0 != 0
+		System::Call 'kernel32::UnmapViewOfFile(p r10)'
+	${EndIf}
+
+	${If} $2 > 0
+	${AndIf} $2 == $4
 		Delete "$1"
 	${Else}
 		Call CheckExistingFile
@@ -353,6 +399,7 @@ Section "${APP_NAME}"
 	!macroundef ToolFile
 	IfErrors failed
 
+	DetailPrint "기존 설치 파일을 확인하는 중입니다."
 	Call CheckInstallDirectory
 
 	${If} $DirectoryError != ""
@@ -383,6 +430,7 @@ Section "${APP_NAME}"
 	CreateDirectory "$INSTDIR\tools"
 	IfErrors failed
 
+	DetailPrint "새 설치 파일을 복사하는 중입니다."
 	!insertmacro UseAppFile "InstallFile"
 	!macro ToolFile FILE_NAME
 		StrCpy $0 "$INSTDIR\tools\${FILE_NAME}"
