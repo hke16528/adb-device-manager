@@ -2,6 +2,8 @@
 mod hotkey;
 #[cfg(windows)]
 mod native;
+#[cfg(windows)]
+mod screen_keyboard;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -61,6 +63,8 @@ pub(crate) enum Update {
 	Closed(DeviceKey, Option<String>),
 	#[cfg(windows)]
 	HotkeyUnavailable(String),
+	#[cfg(windows)]
+	ScreenKeyboardUnavailable,
 }
 
 pub(crate) struct Controller {

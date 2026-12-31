@@ -716,6 +716,13 @@ impl Worker {
 				}
 				#[cfg(windows)]
 				MirrorUpdate::HotkeyUnavailable(error) => self.mirror_issue = Some(error),
+				#[cfg(windows)]
+				MirrorUpdate::ScreenKeyboardUnavailable => {
+					self.mirror_issue = Some(
+						"화면 키보드 자동 전환을 완료하지 못했습니다. 미러링은 그대로 사용할 수 있습니다."
+							.into(),
+					);
+				}
 			}
 		}
 

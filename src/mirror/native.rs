@@ -3,6 +3,7 @@ use std::io::{Read, Seek};
 use std::mem::{ManuallyDrop, size_of};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -38,6 +39,7 @@ use crate::APP_USER_MODEL_ID;
 use crate::inventory::DeviceKey;
 
 use super::hotkey::Registration as HotkeyRegistration;
+use super::screen_keyboard::Session as ScreenKeyboardSession;
 use super::{LanguageShortcut, Launch, Placement, Update};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -62,6 +64,8 @@ pub(super) struct Process {
 	language_shortcut: LanguageShortcut,
 	hotkey: Option<HotkeyRegistration>,
 	hotkey_failed: bool,
+	screen_keyboard_device: Option<(PathBuf, String)>,
+	screen_keyboard: Option<ScreenKeyboardSession>,
 }
 
 struct WindowSearch<'a> {
@@ -80,7 +84,11 @@ impl Process {
 		let mut command = Self::command(&launch);
 		command.stdout(Stdio::null()).stderr(stderr);
 
-		Self::spawn(launch, command, Some(diagnostics))
+		let device = (launch.adb_path.clone(), launch.serial.clone());
+		let mut process = Self::spawn(launch, command, Some(diagnostics))?;
+		process.screen_keyboard_device = Some(device);
+
+		Ok(process)
 	}
 
 	fn command(launch: &Launch) -> Command {
@@ -144,6 +152,8 @@ impl Process {
 			language_shortcut: launch.language_shortcut,
 			hotkey: None,
 			hotkey_failed: false,
+			screen_keyboard_device: None,
+			screen_keyboard: None,
 		})
 	}
 
@@ -157,6 +167,7 @@ impl Process {
 		}
 
 		self.hotkey = None;
+		self.stop_screen_keyboard();
 		self.clear_taskbar_group();
 
 		if let Some(window) = find_window(self.child.id(), &self.title) {
@@ -212,6 +223,7 @@ impl Process {
 			}
 
 			self.update_hotkey(window, updates);
+			self.update_screen_keyboard(Some(window), updates);
 			self.track_window(window, now, updates);
 		} else if !self.announced && now >= self.startup_deadline {
 			return self.finished(
@@ -220,9 +232,35 @@ impl Process {
 			);
 		} else {
 			self.hotkey = None;
+			self.update_screen_keyboard(None, updates);
 		}
 
 		true
+	}
+
+	fn update_screen_keyboard(&mut self, window: Option<HWND>, updates: &Sender<Update>) {
+		if let Some(session) = &self.screen_keyboard {
+			session.bind(window);
+
+			return;
+		}
+
+		if let Some(window) = window
+			&& let Some((adb_path, serial)) = self.screen_keyboard_device.take()
+		{
+			match ScreenKeyboardSession::start(adb_path, serial, window, self.child.id(), updates) {
+				Ok(session) => self.screen_keyboard = Some(session),
+				Err(_) => drop(updates.send(Update::ScreenKeyboardUnavailable)),
+			}
+		}
+	}
+
+	fn stop_screen_keyboard(&self) -> bool {
+		self.screen_keyboard.as_ref().is_none_or(|session| {
+			session.stop();
+
+			session.is_finished()
+		})
 	}
 
 	fn update_taskbar_group(&mut self, window: HWND) {
@@ -319,6 +357,10 @@ impl Process {
 	}
 
 	fn finished(&mut self, updates: &Sender<Update>, error: Option<String>) -> bool {
+		if !self.stop_screen_keyboard() {
+			return true;
+		}
+
 		self.flush_placement(updates);
 		drop(updates.send(Update::Closed(self.key.clone(), error)));
 
@@ -348,6 +390,7 @@ impl Process {
 impl Drop for Process {
 	fn drop(&mut self) {
 		self.hotkey = None;
+		self.stop_screen_keyboard();
 		self.clear_taskbar_group();
 
 		if !matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -405,7 +448,7 @@ fn set_window_taskbar_group(window: HWND, pid: u32, grouped: bool) -> windows::c
 	result
 }
 
-fn create_job() -> windows::core::Result<OwnedHandle> {
+pub(super) fn create_job() -> windows::core::Result<OwnedHandle> {
 	// 이름 없는 Job은 이 앱의 scrcpy 프로세스만 직접 관리한다.
 	let job = unsafe { CreateJobObjectW(None, PCWSTR::null())? };
 	// CreateJobObjectW 성공 시 반환 핸들의 소유권이 호출자에게 이전된다.
@@ -776,7 +819,7 @@ mod tests {
 			width: 345,
 			height: 630,
 		};
-		let mut process = Process::start(Launch {
+		let launch = Launch {
 			key: DeviceKey::Usb(serial.clone()),
 			serial,
 			title,
@@ -785,8 +828,10 @@ mod tests {
 			always_on_top: false,
 			placement: Some(placement),
 			language_shortcut: LanguageShortcut::default(),
-		})
-		.expect("scrcpy 실행에 실패했습니다.");
+		};
+		let command = Process::command(&launch);
+		let mut process =
+			Process::spawn(launch, command, None).expect("scrcpy 실행에 실패했습니다.");
 		let pid = process.child.id();
 		let (updates, received) = mpsc::channel();
 		let until = Instant::now() + Duration::from_secs(14);
@@ -946,6 +991,177 @@ mod tests {
 			"scrcpy에서 {} UHID 보고서 두 건을 확인하지 못했습니다.",
 			language_shortcut.label(),
 		);
+	}
+
+	#[test]
+	#[ignore = "명시적으로 승인한 기기와 이미 열린 scrcpy 창에서만 화면 키보드 설정을 바꾸는 검증"]
+	fn switches_screen_keyboard_for_an_explicit_scrcpy_window() {
+		assert_eq!(
+			env::var_os("ADB_DEVICE_MANAGER_TEST_SCREEN_KEYBOARD").as_deref(),
+			Some(OsStr::new("allow-settings-change")),
+			"선택한 기기의 화면 키보드 설정 변경을 명시적으로 허용해야 합니다."
+		);
+		let serial = env::var("ADB_DEVICE_MANAGER_TEST_MIRROR_SERIAL")
+			.expect("검증을 승인한 기기의 serial 환경 변수가 필요합니다.");
+		let pid = env::var("ADB_DEVICE_MANAGER_TEST_MIRROR_PID")
+			.ok()
+			.and_then(|value| value.parse::<u32>().ok())
+			.filter(|pid| *pid != 0)
+			.expect("기존 scrcpy 창의 프로세스 ID가 필요합니다.");
+		let title: Vec<u16> = env::var("ADB_DEVICE_MANAGER_TEST_MIRROR_WINDOW_TITLE")
+			.ok()
+			.filter(|value| !value.is_empty())
+			.expect("기존 scrcpy 창의 정확한 제목이 필요합니다.")
+			.encode_utf16()
+			.collect();
+		let _target_process =
+			open_scrcpy_for_test(pid).expect("기존 scrcpy 실행 파일을 확인할 수 없습니다.");
+		let window = find_window(pid, &title).expect("지정한 프로세스에서만 테스트 창을 찾습니다.");
+
+		let configured_adb = env::var("ADB_DEVICE_MANAGER_TEST_ADB_PATH").unwrap_or_default();
+		let adb = Adb::new(&configured_adb);
+		let adb_path = adb
+			.executable()
+			.expect("ADB 실행 파일이 필요합니다.")
+			.to_path_buf();
+		let devices = adb
+			.devices()
+			.expect("지정 기기의 ADB 연결 상태를 확인하지 못했습니다.");
+
+		assert!(
+			devices
+				.iter()
+				.any(|device| device.serial == serial && device.state == DeviceState::Online),
+			"지정 기기가 연결되어 있어야 합니다."
+		);
+
+		let user = adb
+			.device_command(&serial, &["shell", "am", "get-current-user"])
+			.ok()
+			.map(|value| value.trim().to_owned())
+			.filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+			.expect("현재 Android 사용자를 확인할 수 없습니다.");
+		let read_setting = || {
+			adb.device_command(
+				&serial,
+				&[
+					"shell",
+					"settings",
+					"--user",
+					&user,
+					"get",
+					"secure",
+					"show_ime_with_hard_keyboard",
+				],
+			)
+			.ok()
+			.map(|value| value.trim().to_owned())
+			.filter(|value| matches!(value.as_str(), "0" | "1" | "null"))
+		};
+		let original = read_setting().expect("화면 키보드 설정의 원래 값을 읽지 못했습니다.");
+		let (updates, received) = mpsc::channel();
+		let keyboard =
+			super::ScreenKeyboardSession::start(adb_path, serial.clone(), window, pid, &updates)
+				.expect("화면 키보드 전환을 시작하지 못했습니다.");
+
+		let result = (|| {
+			let deadline = Instant::now() + Duration::from_secs(90);
+			let wait_for = |expected: &str| {
+				while Instant::now() < deadline {
+					if keyboard.is_finished() {
+						return Err("화면 키보드 전환 작업이 먼저 종료됐습니다.");
+					}
+
+					if read_setting().as_deref() == Some(expected) {
+						return Ok(());
+					}
+
+					thread::sleep(Duration::from_millis(250));
+				}
+
+				Err("지정한 화면 키보드 상태로 바뀌지 않았습니다.")
+			};
+
+			wait_for("0")?;
+			eprintln!("화면 키보드 숨김 설정을 확인했습니다. 이제 기기 화면을 직접 터치하세요.");
+			wait_for("1")?;
+			eprintln!(
+				"기기 직접 터치 후 화면 키보드 표시 설정을 확인했습니다. 이제 PC의 미러링 창 안을 클릭하세요."
+			);
+			wait_for("0")?;
+			eprintln!(
+				"PC 클릭 후 다시 숨김 설정이 적용됐습니다. 12초 동안 미러링 창에서 입력을 확인하세요."
+			);
+			thread::sleep(Duration::from_secs(12));
+
+			if keyboard.is_finished() || read_setting().as_deref() != Some("0") {
+				return Err("12초 뒤 화면 키보드 숨김 설정이 유지되지 않았습니다.");
+			}
+
+			eprintln!(
+				"12초 뒤에도 숨김 설정이 유지되는 것을 확인했습니다. 기기 설정을 복구합니다."
+			);
+
+			Ok::<_, &str>(())
+		})();
+
+		keyboard.stop();
+		let stop_deadline = Instant::now() + Duration::from_secs(3);
+
+		while !keyboard.is_finished() && Instant::now() < stop_deadline {
+			thread::sleep(Duration::from_millis(20));
+		}
+
+		assert!(
+			keyboard.is_finished(),
+			"화면 키보드 작업이 정리되지 않았습니다."
+		);
+		assert!(
+			read_setting().as_deref() == Some(original.as_str()),
+			"화면 키보드 원래 설정이 복원되지 않았습니다."
+		);
+		eprintln!("화면 키보드 원래 설정을 확인했습니다.");
+		assert!(
+			!received
+				.try_iter()
+				.any(|update| matches!(update, Update::ScreenKeyboardUnavailable)),
+			"화면 키보드 자동 전환 프로세스가 실패했습니다."
+		);
+		result.expect("화면 키보드 상태 전환 검증 실패");
+	}
+
+	fn open_scrcpy_for_test(pid: u32) -> Option<std::os::windows::io::OwnedHandle> {
+		use std::os::windows::io::FromRawHandle;
+		use std::path::Path;
+
+		use windows::Win32::System::Threading::{
+			OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+			QueryFullProcessImageNameW,
+		};
+		use windows::core::PWSTR;
+
+		// 유효한 PID를 조회하고 성공하면 테스트가 소유하는 프로세스 핸들로 변환한다.
+		let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+
+		// OpenProcess가 넘긴 유효한 핸들의 소유권을 테스트로 이전한다.
+		let process = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle.0) };
+		let mut path = vec![0u16; 32_768];
+		let mut len = u32::try_from(path.len()).ok()?;
+
+		// 핸들을 유지하고 길이가 명시된 버퍼에 실행 파일 경로를 받는다.
+		unsafe {
+			QueryFullProcessImageNameW(
+				handle,
+				PROCESS_NAME_WIN32,
+				PWSTR(path.as_mut_ptr()),
+				&mut len,
+			)
+		}
+		.ok()?;
+		let path = String::from_utf16_lossy(path.get(..usize::try_from(len).ok()?)?);
+		let name = Path::new(&path).file_name()?.to_str()?;
+
+		name.eq_ignore_ascii_case("scrcpy.exe").then_some(process)
 	}
 
 	fn wait_for_test_key(hotkey: &super::HotkeyRegistration) {
